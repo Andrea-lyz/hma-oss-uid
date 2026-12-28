@@ -10,7 +10,7 @@
     <a href="https://github.com/qiulai22/hma-oss-uid/actions"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/qiulai22/hma-oss-uid/build-uid-module.yml?branch=master&style=flat-square&label=Build&logo=github"></a>
     <a href="https://github.com/qiulai22/hma-oss-uid/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/qiulai22/hma-oss-uid/total?style=flat-square&label=Downloads&logo=github"></a>
     <a href="https://github.com/frknkrc44/HMA-OSS"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-frknkrc44%2FHMA--OSS-blue?style=flat-square&logo=github"></a>
-    <a href="LICENSE.md"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square"></a>
+    <a href="LICENSE.md"><img alt="License" src="https://img.shields.io/github/license/qiulai22/hma-oss-uid?style=flat-square&label=License"></a>
   </p>
 
   <p>
