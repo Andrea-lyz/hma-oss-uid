@@ -1,10 +1,10 @@
 {
   "project": "HMA-OSS-UID",
   "url": "https://github.com/frknkrc44/HMA-OSS",
-  "base_commit": "d5af34df21c37372a8308befad0b5220afb7703f",
-  "local_version": "HMA-OSS UID v1.4",
+  "base_commit": "10b04a617b1b0d6518b64cb8aad452744860b0eb",
+  "local_version": "HMA-OSS UID v1.6",
   "release_asset": "HMA-OSS-UID-*.zip",
   "maintainer": "qiulai22",
-  "prepared": "2026-12-24",
+  "prepared": "2026-12-29",
   "upstream_branch": "future"
 }
