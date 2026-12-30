@@ -126,6 +126,7 @@ class SettingsFragment : Fragment(R.layout.fragment_settings), PreferenceFragmen
                 "themeColor" -> PrefManager.themeColor
                 "darkTheme" -> PrefManager.darkTheme.toString()
                 "maxLogSize" -> ConfigManager.maxLogSize.toString()
+                "uidFilterMode" -> ConfigManager.uidFilterMode
                 "loggingLevel" -> {
                     when {
                         ConfigManager.detailLog -> "0"
@@ -177,6 +178,7 @@ class SettingsFragment : Fragment(R.layout.fragment_settings), PreferenceFragmen
                 "themeColor" -> PrefManager.themeColor = value!!
                 "darkTheme" -> PrefManager.darkTheme = value!!.toInt()
                 "maxLogSize" -> ConfigManager.maxLogSize = value!!.toInt()
+                "uidFilterMode" -> ConfigManager.uidFilterMode = value ?: Constants.UID_FILTER_MODE_AUTO
                 "loggingLevel" -> {
                     ConfigManager.detailLog = value == "0"
                     ConfigManager.errorOnlyLog = value == "2"
@@ -304,7 +306,8 @@ class SettingsFragment : Fragment(R.layout.fragment_settings), PreferenceFragmen
                             var complete = false
                             for (attempt in 0 until 300) {
                                 val status = ServiceClient.uidFilterStatus
-                                if ((enabled && status.startsWith("READY ")) || (!enabled && status == "OFF")) {
+                                if ((enabled && (status.startsWith("READY ") || status == "TOSYA_ACTIVE")) ||
+                                    (!enabled && (status == "OFF" || status == "OFF_TOSYA"))) {
                                     complete = true
                                     break
                                 }

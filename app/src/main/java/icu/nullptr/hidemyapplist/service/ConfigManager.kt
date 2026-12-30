@@ -70,6 +70,13 @@ object ConfigManager {
             saveConfig()
         }
 
+    var uidFilterMode: String
+        get() = icu.nullptr.hidemyapplist.common.Constants.normalizeUidFilterMode(config.uidFilterMode)
+        set(value) {
+            config.uidFilterMode = icu.nullptr.hidemyapplist.common.Constants.normalizeUidFilterMode(value)
+            saveConfig()
+        }
+
     var errorOnlyLog: Boolean
         get() = config.errorOnlyLog
         set(value) {

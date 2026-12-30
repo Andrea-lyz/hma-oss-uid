@@ -26,6 +26,15 @@
         android:title="@string/uid_filter_per_app"
         android:summary="@string/uid_filter_per_app_single_summary"
         app:singleLineTitle="false" />
+    <ListPreference
+        android:defaultValue="inherit"
+        android:dependency="enableHide"
+        android:entries="@array/uid_filter_mode_override_texts"
+        android:entryValues="@array/uid_filter_mode_override_values"
+        android:key="uidFilterModeOverride"
+        android:summary="%s"
+        android:title="@string/uid_filter_mode_override_title"
+        app:singleLineTitle="false" />
 
     <PreferenceCategory
         android:dependency="enableHide"
