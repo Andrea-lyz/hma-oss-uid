@@ -45,6 +45,69 @@ fun main() {
         "com.hidden.ime/.SecretIme;123", "com.google.android.inputmethod.latin/.LatinIME", pred)
     check(hist.changed && hist.value == "com.google.android.inputmethod.latin/.LatinIME;-1")
 
+    // notified_non_accessibility_category_services format
+    val extHidden = setOf(
+        "com.omarea.vtools",
+        "com.microsoft.appmanager",
+        "com.sina.weibo",
+        "com.salt.music",
+        "com.spotify.music",
+        "com.quark.browser",
+        "com.levelinfinite.sgameGlobal",
+    )
+    val extPred: (String) -> Boolean = { it in extHidden }
+    val nonA11y = SettingsFilterUtils.filterColonSeparatedComponents(
+        "com.omarea.vtools/.AccessibilitySceneMode", extPred)
+    check(nonA11y.changed && nonA11y.value == "")
+
+    // QS tiles (sysui_qs_tiles / oplus_sysui_qs_tiles)
+    val tiles = SettingsFilterUtils.filterQsTiles(
+        "wifi,bt,innerFake_media,custom(com.microsoft.appmanager/.quicksettings.WindowsLinkTileService),custom(com.coloros.oshare/com.oplus.oshare.OshareTileService),location",
+        extPred)
+    check(tiles.changed && tiles.value == "wifi,bt,innerFake_media,custom(com.coloros.oshare/com.oplus.oshare.OshareTileService),location")
+    val tilesUnchanged = SettingsFilterUtils.filterQsTiles(
+        "wifi,custom(com.coloros.oshare/com.oplus.oshare.OshareTileService)", extPred)
+    check(!tilesUnchanged.changed && tilesUnchanged.value == "wifi,custom(com.coloros.oshare/com.oplus.oshare.OshareTileService)")
+
+    // Media button receiver (multi-entry ColorOS format + single-entry format)
+    val mbrMulti = SettingsFilterUtils.filterMediaButtonReceiver(
+        "com.salt.music/com.salt.music.service.MediaButtonIntentReceiver,0,1-com.aspiro.tidal/com.aspiro.wamp.player.ExtendedMediaButtonReceiver,0,1-com.spotify.music/com.spotify.mediasession.mediasession,0,1",
+        extPred)
+    check(mbrMulti.changed && mbrMulti.value == "com.aspiro.tidal/com.aspiro.wamp.player.ExtendedMediaButtonReceiver,0,1")
+    val mbrSingle = SettingsFilterUtils.filterMediaButtonReceiver(
+        "com.salt.music/com.salt.music.service.MediaButtonIntentReceiver,0,1", extPred)
+    check(mbrSingle.changed && mbrSingle.value == "")
+    val mbrVisible = SettingsFilterUtils.filterMediaButtonReceiver(
+        "com.aspiro.tidal/com.aspiro.wamp.player.ExtendedMediaButtonReceiver,0,1", extPred)
+    check(!mbrVisible.changed && mbrVisible.value == "com.aspiro.tidal/com.aspiro.wamp.player.ExtendedMediaButtonReceiver,0,1")
+
+    // Delimited packages: comma (with/without trailing comma), semicolon, colon, #hash, :state
+    val frozen = SettingsFilterUtils.filterDelimitedPackages(
+        "com.eg.android.AlipayGphone,com.tencent.mm,com.sina.weibo,", ',', extPred)
+    check(frozen.changed && frozen.value == "com.eg.android.AlipayGphone,com.tencent.mm,")
+    val blockedOnly = SettingsFilterUtils.filterDelimitedPackages("com.sina.weibo", ',', extPred)
+    check(blockedOnly.changed && blockedOnly.value == "")
+    val semi = SettingsFilterUtils.filterDelimitedPackages(
+        "com.coloros.backuprestore;com.sina.weibo;com.heytap.music", ';', extPred)
+    check(semi.changed && semi.value == "com.coloros.backuprestore;com.heytap.music")
+    val colon = SettingsFilterUtils.filterDelimitedPackages(
+        "com.visible.a:com.sina.weibo:com.visible.b", ':', extPred)
+    check(colon.changed && colon.value == "com.visible.a:com.visible.b")
+    val hashes = SettingsFilterUtils.filterDelimitedPackages(
+        "com.quark.browser#BBE2FF,com.visible.app#112233", ',', extPred)
+    check(hashes.changed && hashes.value == "com.visible.app#112233")
+    val states = SettingsFilterUtils.filterDelimitedPackages(
+        "com.levelinfinite.sgameGlobal:1,com.visible.game:0", ',', extPred)
+    check(states.changed && states.value == "com.visible.game:0")
+    val unchangedDelim = SettingsFilterUtils.filterDelimitedPackages("com.visible.a,com.visible.b", ',', extPred)
+    check(!unchangedDelim.changed && unchangedDelim.value == "com.visible.a,com.visible.b")
+
+    // Single package
+    val singleHidden = SettingsFilterUtils.filterSinglePackage("com.sina.weibo", extPred)
+    check(singleHidden.changed && singleHidden.value == "")
+    val singleVis = SettingsFilterUtils.filterSinglePackage("com.visible.a", extPred)
+    check(!singleVis.changed && singleVis.value == "com.visible.a")
+
     println("PASS SettingsFilterUtils host JVM tests")
 }
 ''', encoding='utf-8')

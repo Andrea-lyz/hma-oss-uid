@@ -37,15 +37,96 @@ class ContentProviderHook : IFrameworkHook {
             Constants.SETTINGS_SYSTEM,
         )
 
-        val defaultSanitizedSecureKeys = setOf(
+        val defaultSecureColonKeys = setOf(
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            Settings.Secure.ACCESSIBILITY_ENABLED,
-            Settings.Secure.TOUCH_EXPLORATION_ENABLED,
             Constants.ENABLED_NOTIFICATION_LISTENERS,
             Constants.ENABLED_NOTIFICATION_ASSISTANT,
-            Settings.Secure.ENABLED_INPUT_METHODS,
-            Settings.Secure.DEFAULT_INPUT_METHOD,
-            Constants.INPUT_METHODS_SUBTYPE_HISTORY,
+            "notified_non_accessibility_category_services",
+            "accessibility_turn_off_skip_package",
+        )
+
+        val defaultSecureQsTileKeys = setOf(
+            "sysui_qs_tiles",
+            "oplus_sysui_qs_tiles",
+        )
+
+        val defaultSecureMediaButtonKeys = setOf(
+            "media_button_receiver",
+            "vivo_media_button_receiver",
+        )
+
+        val defaultSecureCommaKeys = setOf(
+            "blocked_remind_pkg_name_record",
+            "frozen_dlg",
+            "pregrant_packages",
+            "no_frozen",
+            "screen_share_protect_sensitive_app",
+            "gservices_restricted_app",
+            "top_notification",
+            "miui_home_hide_app_list",
+            "com.xiaomi.market_need_update_app_packages_list",
+            "miui_recents_privacy_thumbnail_blur",
+            "taplus_blacklist",
+            "xiaoai_recognize_appblacklist",
+            "allow_notification_applist_v3",
+            "key_ongoing_app_list",
+            "edge_lighting_recommend_app_list",
+        )
+
+        val defaultSecureSemicolonKeys = setOf(
+            "mcs_not_intercept_pkg",
+        )
+
+        val defaultSecureSinglePkgKeys = setOf(
+            "xiaomi_mi_play_last_playing_package_name",
+        )
+
+        val defaultGlobalCommaKeys = setOf(
+            "systemui_icon_badge_packages",
+            "safe_readapps_list",
+            "oplus_games_low_latency_state",
+            "otch_auto_favorite_packages",
+            "translate_during_allow_apps",
+        )
+
+        val defaultSystemSemicolonKeys = setOf(
+            "oplus_font_kill_protect_list",
+        )
+
+        val defaultSystemCommaKeys = setOf(
+            "locked_apps",
+            "manual_modified_app_list",
+            "upslide_quick_launch_apps",
+            "super_power_save_desktop_app_list",
+        )
+
+        val defaultSystemSinglePkgKeys = setOf(
+            "last_app_dark_mode_pkg",
+            "current_background_game_package",
+        )
+
+        val defaultSanitizedKeysByDb = mapOf(
+            Constants.SETTINGS_SECURE to (
+                defaultSecureColonKeys +
+                    setOf(
+                        Settings.Secure.ACCESSIBILITY_ENABLED,
+                        Settings.Secure.TOUCH_EXPLORATION_ENABLED,
+                        Settings.Secure.ENABLED_INPUT_METHODS,
+                        Settings.Secure.DEFAULT_INPUT_METHOD,
+                        Constants.INPUT_METHODS_SUBTYPE_HISTORY,
+                    ) +
+                    defaultSecureQsTileKeys +
+                    defaultSecureMediaButtonKeys +
+                    defaultSecureCommaKeys +
+                    defaultSecureSemicolonKeys +
+                    defaultSecureSinglePkgKeys
+                ),
+            Constants.SETTINGS_GLOBAL to defaultGlobalCommaKeys,
+            Constants.SETTINGS_SYSTEM to (
+                defaultSystemSemicolonKeys +
+                    defaultSystemCommaKeys +
+                    defaultSystemSinglePkgKeys
+                ),
         )
     }
 
@@ -79,7 +160,7 @@ class ContentProviderHook : IFrameworkHook {
                     if (database !in validDBs) return@hookBefore hookData.doSkipAfter()
 
                     if (!service.isAnySettingsReplacementsEnabled(caller) &&
-                        database != Constants.SETTINGS_SECURE) {
+                        database !in defaultSanitizedKeysByDb) {
                         return@hookBefore hookData.doSkipAfter()
                     }
 
@@ -196,10 +277,9 @@ class ContentProviderHook : IFrameworkHook {
                     }
 
                     if (!service.isAnySettingsReplacementsEnabled(caller)) {
-                        if (database != Constants.SETTINGS_SECURE) {
-                            return@hookBefore hookData.doSkipAfter()
-                        }
-                        if (method.startsWith("GET_") && name !in defaultSanitizedSecureKeys) {
+                        val allowedKeys = defaultSanitizedKeysByDb[database]
+                            ?: return@hookBefore hookData.doSkipAfter()
+                        if (method.startsWith("GET_") && name !in allowedKeys) {
                             return@hookBefore hookData.doSkipAfter()
                         }
                     }
@@ -286,68 +366,103 @@ class ContentProviderHook : IFrameworkHook {
             return true to repl.value
         }
 
-        // Default hidden-package sanitization for Settings.Secure so Settings values stay
-        // consistent with AccessibilityHook and ImmHook even when presets are not enabled.
-        if (dbName != Constants.SETTINGS_SECURE || !service.isHookEnabled(caller)) {
+        // Default hidden-package sanitization for Settings values so Settings stay
+        // consistent with framework hooks even when user settings presets are disabled.
+        if (!service.isHookEnabled(caller)) {
             return false to null
         }
 
-        return when (name) {
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            Constants.ENABLED_NOTIFICATION_LISTENERS,
-            Constants.ENABLED_NOTIFICATION_ASSISTANT -> {
-                val res = SettingsFilterUtils.filterColonSeparatedComponents(realValue) { pkg ->
-                    service.shouldHide(caller, pkg)
+        val hidePred: (String) -> Boolean = { pkg -> service.shouldHide(caller, pkg) }
+        return when (dbName) {
+            Constants.SETTINGS_SECURE -> when (name) {
+                in defaultSecureColonKeys -> {
+                    val res = SettingsFilterUtils.filterColonSeparatedComponents(realValue, hidePred)
+                    if (res.changed) true to res.value else false to null
                 }
-                if (res.changed) true to res.value else false to null
-            }
-            Settings.Secure.ACCESSIBILITY_ENABLED,
-            Settings.Secure.TOUCH_EXPLORATION_ENABLED -> {
-                if (realValue == "1") {
-                    val rawServices = binderLocalScope {
-                        runCatching {
-                            Settings.Secure.getString(
-                                application.contentResolver,
-                                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                            )
-                        }.getOrNull()
+                Settings.Secure.ACCESSIBILITY_ENABLED,
+                Settings.Secure.TOUCH_EXPLORATION_ENABLED -> {
+                    if (realValue == "1") {
+                        val rawServices = binderLocalScope {
+                            runCatching {
+                                Settings.Secure.getString(
+                                    application.contentResolver,
+                                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                                )
+                            }.getOrNull()
+                        }
+                        val res = SettingsFilterUtils.filterColonSeparatedComponents(rawServices, hidePred)
+                        if (res.changed && res.value.isEmpty()) true to "0" else false to null
+                    } else {
+                        false to null
                     }
-                    val res = SettingsFilterUtils.filterColonSeparatedComponents(rawServices) { pkg ->
-                        service.shouldHide(caller, pkg)
+                }
+                Settings.Secure.ENABLED_INPUT_METHODS -> {
+                    val res = SettingsFilterUtils.filterColonSeparatedComponents(realValue, hidePred)
+                    if (res.changed) {
+                        val out = res.value.ifEmpty {
+                            service.getVisibleFallbackInputMethodId(caller).orEmpty()
+                        }
+                        true to out
+                    } else {
+                        false to null
                     }
-                    if (res.changed && res.value.isEmpty()) true to "0" else false to null
-                } else {
-                    false to null
                 }
-            }
-            Settings.Secure.ENABLED_INPUT_METHODS -> {
-                val res = SettingsFilterUtils.filterColonSeparatedComponents(realValue) { pkg ->
-                    service.shouldHide(caller, pkg)
-                }
-                if (res.changed) {
-                    val out = res.value.ifEmpty {
-                        service.getVisibleFallbackInputMethodId(caller).orEmpty()
+                Settings.Secure.DEFAULT_INPUT_METHOD -> {
+                    val pkg = SettingsFilterUtils.extractPackageFromEntry(realValue)
+                    if (pkg != null && service.shouldHide(caller, pkg)) {
+                        val fallback = service.getVisibleFallbackInputMethodId(caller)
+                        if (fallback != null) true to fallback else false to null
+                    } else {
+                        false to null
                     }
-                    true to out
-                } else {
-                    false to null
                 }
-            }
-            Settings.Secure.DEFAULT_INPUT_METHOD -> {
-                val pkg = SettingsFilterUtils.extractPackageFromEntry(realValue)
-                if (pkg != null && service.shouldHide(caller, pkg)) {
-                    val fallback = service.getVisibleFallbackInputMethodId(caller)
-                    if (fallback != null) true to fallback else false to null
-                } else {
-                    false to null
+                Constants.INPUT_METHODS_SUBTYPE_HISTORY -> {
+                    val res = SettingsFilterUtils.filterSubtypeHistory(realValue, null, hidePred)
+                    if (res.changed) true to res.value else false to null
                 }
+                in defaultSecureQsTileKeys -> {
+                    val res = SettingsFilterUtils.filterQsTiles(realValue, hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSecureMediaButtonKeys -> {
+                    val res = SettingsFilterUtils.filterMediaButtonReceiver(realValue, hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSecureCommaKeys -> {
+                    val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ',', hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSecureSemicolonKeys -> {
+                    val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ';', hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSecureSinglePkgKeys -> {
+                    val res = SettingsFilterUtils.filterSinglePackage(realValue, hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                else -> false to null
             }
-            Constants.INPUT_METHODS_SUBTYPE_HISTORY -> {
-                val res = SettingsFilterUtils.filterSubtypeHistory(
-                    realValue,
-                    null,
-                ) { pkg -> service.shouldHide(caller, pkg) }
-                if (res.changed) true to res.value else false to null
+            Constants.SETTINGS_GLOBAL -> when (name) {
+                in defaultGlobalCommaKeys -> {
+                    val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ',', hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                else -> false to null
+            }
+            Constants.SETTINGS_SYSTEM -> when (name) {
+                in defaultSystemSemicolonKeys -> {
+                    val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ';', hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSystemCommaKeys -> {
+                    val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ',', hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                in defaultSystemSinglePkgKeys -> {
+                    val res = SettingsFilterUtils.filterSinglePackage(realValue, hidePred)
+                    if (res.changed) true to res.value else false to null
+                }
+                else -> false to null
             }
             else -> false to null
         }

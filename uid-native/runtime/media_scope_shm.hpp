@@ -1,4 +1,5 @@
 #pragma once
+#include "tosya_detect.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -28,6 +29,7 @@ namespace hma_uid::media_shm {
 
 constexpr uint32_t kShmMagic = 0x484D414Du; // "HMAM"
 constexpr uint32_t kShmVersion = 1u;
+constexpr uint32_t kShmFlagTosyaDirGuards = 1u << 0;
 constexpr size_t kShmTotalBytes = 4u * 1024u * 1024u; // 4 MiB (2 MiB/slot)
 constexpr size_t kHeaderBytes = 64u;
 constexpr size_t kSlotBytes = (kShmTotalBytes - kHeaderBytes) / 2u;
@@ -37,7 +39,8 @@ struct alignas(64) Header {
     uint32_t version;
     std::atomic<uint32_t> seq;
     std::atomic<uint32_t> active_slot;
-    uint32_t reserved[12];
+    std::atomic<uint32_t> flags;
+    uint32_t reserved[11];
 };
 static_assert(sizeof(Header) == kHeaderBytes, "Media shm header size");
 
@@ -77,6 +80,7 @@ inline void write_rules_to_shm(void* base, const std::vector<CallerRules>& rules
         hdr->version = kShmVersion;
         hdr->seq.store(0u, std::memory_order_relaxed);
         hdr->active_slot.store(0u, std::memory_order_relaxed);
+        hdr->flags.store(0u, std::memory_order_relaxed);
     }
 
     const uint32_t next_slot = 1u - (hdr->active_slot.load(std::memory_order_relaxed) & 1u);
@@ -136,6 +140,13 @@ inline void write_rules_to_shm(void* base, const std::vector<CallerRules>& rules
     hdr->seq.store(cur + 2u, std::memory_order_release);
 }
 
+inline void write_shm_flags(void* base, uint32_t flags) noexcept {
+    if (!base) return;
+    auto* hdr = static_cast<Header*>(base);
+    if (hdr->magic != kShmMagic || hdr->version != kShmVersion) return;
+    hdr->flags.store(flags, std::memory_order_release);
+}
+
 inline bool lookup_in_slot(const uint8_t* slot_base, uint32_t caller_uid,
                            const char* name, size_t name_len, bool* caller_has_any) noexcept {
     const auto* shdr = reinterpret_cast<const SlotHeader*>(slot_base);
@@ -185,6 +196,13 @@ class ShmReader {
 public:
     void attach(const void* base) noexcept { base_ = base; }
     bool attached() const noexcept { return base_ != nullptr; }
+
+    bool tosya_dir_guards() const noexcept {
+        if (!base_) return false;
+        const auto* hdr = static_cast<const Header*>(base_);
+        if (hdr->magic != kShmMagic || hdr->version != kShmVersion) return false;
+        return (hdr->flags.load(std::memory_order_acquire) & kShmFlagTosyaDirGuards) != 0u;
+    }
 
     bool is_hidden(uint32_t caller_uid, const char* name, size_t name_len) const noexcept {
         if (!base_ || caller_uid % 100000u < 10000u) return false;
@@ -382,12 +400,14 @@ inline bool recv_one_byte(int sock, char& out) noexcept {
 }
 
 inline void write_companion_status(const std::string& scope_dir, uint32_t media_pid,
-                                   bool armed, size_t caller_count) noexcept {
+                                   bool armed, size_t caller_count,
+                                   bool tosya_guards = false) noexcept {
     if (scope_dir.empty()) return;
     std::string path = scope_dir + "/companion_status";
     FILE* f = fopen(path.c_str(), "we");
     if (!f) return;
-    fprintf(f, "pid=%u armed=%d callers=%zu\n", media_pid, armed ? 1 : 0, caller_count);
+    fprintf(f, "pid=%u armed=%d callers=%zu tosya_guards=%d\n",
+            media_pid, armed ? 1 : 0, caller_count, tosya_guards ? 1 : 0);
     fclose(f);
     chmod(path.c_str(), 0644);
 }
@@ -417,6 +437,8 @@ inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
     std::string scope_dir;
     load_media_scope_from_disk(rules, active_key, scope_dir);
     write_rules_to_shm(base, rules);
+    bool tosya_guards = hma_uid::probe_tosya_netlink_status().has_dir_guards();
+    write_shm_flags(base, tosya_guards ? kShmFlagTosyaDirGuards : 0u);
 
     if (!send_one_byte(client, 'R')) {
         munmap(base, kShmTotalBytes);
@@ -427,7 +449,7 @@ inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
     char ack = 'X';
     const bool got_ack = recv_one_byte(client, ack);
     const bool armed = got_ack && ack == 'A';
-    write_companion_status(scope_dir, media_pid, armed, rules.size());
+    write_companion_status(scope_dir, media_pid, armed, rules.size(), tosya_guards);
     shutdown(client, SHUT_RDWR);
     if (!armed) {
         munmap(base, kShmTotalBytes);
@@ -464,9 +486,18 @@ inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
         }
 
         std::string prev_dir = scope_dir;
-        if (load_media_scope_from_disk(rules, active_key, scope_dir)) {
+        const bool rules_changed = load_media_scope_from_disk(rules, active_key, scope_dir);
+        if (rules_changed) {
             write_rules_to_shm(base, rules);
-            write_companion_status(scope_dir, media_pid, true, rules.size());
+        }
+        const bool next_tosya_guards = hma_uid::probe_tosya_netlink_status().has_dir_guards();
+        const bool flags_changed = (next_tosya_guards != tosya_guards);
+        if (flags_changed) {
+            tosya_guards = next_tosya_guards;
+            write_shm_flags(base, tosya_guards ? kShmFlagTosyaDirGuards : 0u);
+        }
+        if (rules_changed || flags_changed) {
+            write_companion_status(scope_dir, media_pid, true, rules.size(), tosya_guards);
         }
         if (ifd >= 0 && !scope_dir.empty() && (wd_scope < 0 || scope_dir != prev_dir)) {
             if (wd_scope >= 0) inotify_rm_watch(ifd, wd_scope);

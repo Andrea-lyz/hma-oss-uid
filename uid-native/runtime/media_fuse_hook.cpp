@@ -47,6 +47,9 @@ struct PolicyAdapter {
     bool has_rules_for(uint32_t uid) const noexcept {
         return reader && reader->has_rules_for(uid);
     }
+    bool keep_app_data_bpf() const noexcept {
+        return reader && reader->tosya_dir_guards();
+    }
 };
 
 hma_uid::media_shm::ShmReader g_shm_reader;

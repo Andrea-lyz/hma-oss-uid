@@ -261,11 +261,10 @@ public:
             return dec;
         }
 
-        // Match each bucket's exact plain-FUSE non-existent baseline:
-        // - Android/media: mkdir/create/mknod/symlink/link -> EACCES, unlink/rmdir -> ENOENT.
-        // - Android/data & Android/obb (with fuse-bpf detached): all ops -> ENOENT.
+        // Match stock fuse-bpf baseline across Android/{media,data,obb}:
+        // mkdir/create/mknod/symlink/link -> EACCES, unlink/rmdir -> ENOENT.
         if (is_pkg_bucket_role(node_role)) {
-            const int32_t create_err = (node_role == NodeRole::app_data_dir) ? ENOENT : EACCES;
+            const int32_t create_err = EACCES;
             const char* name = nullptr;
             size_t name_len = 0;
             int32_t deny_err = 0;
@@ -293,6 +292,13 @@ public:
                 dec.error_code = deny_err;
                 dec.unique = in->unique;
                 return dec;
+            }
+            // When fuse-bpf is detached on Android/data or Android/obb (non-Tosya fallback),
+            // track non-hidden app MKDIR requests so absent-package -ENOENT replies can be
+            // rewritten to -EACCES to match stock fuse-bpf (Rookie Detector BLOCK 8 parity).
+            if (op == FUSE_MKDIR && name && node_role == NodeRole::app_data_dir &&
+                !policy_.keep_app_data_bpf() && (in->uid % 100000u) >= 10000u) {
+                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, lower_ascii(name, name_len), false});
             }
         }
 
@@ -324,7 +330,7 @@ public:
                         }
                         if (is_pkg_bucket_role(new_role) && policy_.is_hidden(in->uid, newname, newlen)) {
                             dec.synth_error = true;
-                            dec.error_code = (new_role == NodeRole::app_data_dir) ? ENOENT : EACCES;
+                            dec.error_code = EACCES;
                             dec.unique = in->unique;
                             return dec;
                         }
@@ -354,6 +360,14 @@ public:
             req = std::move(it->second);
             pending_.erase(it);
             pending_count_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        }
+
+        // Match stock fuse-bpf EACCES ("Permission denied") for absent-package mkdir
+        // under Android/data and Android/obb when fuse-bpf is detached.
+        if (req.opcode == FUSE_MKDIR && req.parent_role == NodeRole::app_data_dir && out_hdr.error == -ENOENT) {
+            rewritten.assign(orig, orig + orig_len);
+            reinterpret_cast<fuse_out_header*>(rewritten.data())->error = -EACCES;
+            return true;
         }
 
         if (out_hdr.error != 0) return false;
@@ -387,10 +401,14 @@ public:
                 record_node_locked(entry.nodeid, child_role, child_pkg, 1);
             }
 
-            // Detach fuse-bpf from Android/data and Android/obb parent directories ONLY
-            // so child lookups take plain FUSE (dir.c negative-dentry conversion on -ENOENT
-            // -> FUSE_MKDIR -> -ENOENT matching absent baseline) while keeping owner passthrough.
+            // When Tosya v12+ kernel directory guards are active, keep native fuse-bpf
+            // attached on Android/data and Android/obb so stock EACCES semantics stay intact.
+            // Without Tosya, detach fuse-bpf from Android/data and Android/obb parent dirs
+            // so child lookups take plain FUSE (while FUSE_MKDIR replies map -ENOENT -> -EACCES).
             if (child_role == NodeRole::app_data_dir) {
+                if (policy_.keep_app_data_bpf()) {
+                    return false;
+                }
                 constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
                 if (req.is_postfilter) {
                     const FuseEntryBpfOut remove_bpf{kFuseActionRemove, 0, kFuseActionRemove, 0};

@@ -33,6 +33,7 @@
 #include "../runtime/uid_notification.hpp"
 #include "../runtime/media_scope_shm.hpp"
 #include "../runtime/media_fuse_protocol.hpp"
+#include "../runtime/tosya_detect.hpp"
 
 static void check(bool ok, const char* what) {
     if (!ok) {
@@ -272,6 +273,7 @@ static void test_media_fuse_protocol() {
         ShmReader* r;
         bool is_hidden(uint32_t u, const char* n, size_t l) const { return r->is_hidden(u, n, l); }
         bool has_rules_for(uint32_t u) const { return r->has_rules_for(u); }
+        bool keep_app_data_bpf() const { return r->tosya_dir_guards(); }
     };
     FuseMediaFilter<Adapter> filter{Adapter{&reader}};
     std::vector<uint8_t> rewritten;
@@ -427,32 +429,51 @@ static void test_media_fuse_protocol() {
             auto s_dec = filter.on_request(s_req.data(), s_req.size());
             check(s_dec.synth_error && s_dec.error_code == ENOENT, "scoped bucket lookup -> ENOENT");
 
-            // FUSE_MKDIR hidden -> ENOENT (matches plain-FUSE Android/data & Android/obb absent baseline); non-hidden -> passthrough.
+            // FUSE_MKDIR hidden -> EACCES (matches stock fuse-bpf baseline); non-hidden -> passthrough (tracked for -ENOENT -> -EACCES rewrite).
             const char* hname = "com.hidden.app";
             std::vector<uint8_t> mk_h(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(hname) + 1, 0);
             auto* mkh = reinterpret_cast<fuse_in_header*>(mk_h.data());
             mkh->len = static_cast<uint32_t>(mk_h.size()); mkh->opcode = FUSE_MKDIR; mkh->unique = next_unique++; mkh->nodeid = bucket_nid; mkh->uid = 10050;
             memcpy(mk_h.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), hname, strlen(hname) + 1);
             auto mk_h_dec = filter.on_request(mk_h.data(), mk_h.size());
-            check(mk_h_dec.synth_error && mk_h_dec.error_code == ENOENT, "bucket mkdir hidden -> ENOENT");
+            check(mk_h_dec.synth_error && mk_h_dec.error_code == EACCES, "bucket mkdir hidden -> EACCES");
 
             const char* vname = "com.visible.app";
+            const uint64_t mk_v_unique = next_unique++;
             std::vector<uint8_t> mk_v(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(vname) + 1, 0);
             auto* mkv = reinterpret_cast<fuse_in_header*>(mk_v.data());
-            mkv->len = static_cast<uint32_t>(mk_v.size()); mkv->opcode = FUSE_MKDIR; mkv->unique = next_unique++; mkv->nodeid = bucket_nid; mkv->uid = 10050;
+            mkv->len = static_cast<uint32_t>(mk_v.size()); mkv->opcode = FUSE_MKDIR; mkv->unique = mk_v_unique; mkv->nodeid = bucket_nid; mkv->uid = 10050;
             memcpy(mk_v.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), vname, strlen(vname) + 1);
             check(!filter.on_request(mk_v.data(), mk_v.size()).synth_error, "bucket mkdir visible passes through");
+            {
+                // Absent-package -ENOENT reply from MediaProvider is rewritten to -EACCES.
+                fuse_out_header enoent_rep{sizeof(fuse_out_header), -ENOENT, mk_v_unique};
+                check(filter.on_reply(reinterpret_cast<const uint8_t*>(&enoent_rep), sizeof(enoent_rep), rewritten),
+                      "bucket mkdir absent -ENOENT rewritten");
+                check(rewritten.size() == sizeof(fuse_out_header) &&
+                      reinterpret_cast<const fuse_out_header*>(rewritten.data())->error == -EACCES,
+                      "bucket mkdir absent -ENOENT -> -EACCES");
+            }
+            // Owner mkdir returning 0 or -EEXIST stays untouched.
+            for (int32_t owner_err : {int32_t(0), int32_t(-EEXIST)}) {
+                const uint64_t own_u = next_unique++;
+                mkv->unique = own_u;
+                check(!filter.on_request(mk_v.data(), mk_v.size()).synth_error, "owner mkdir passes through");
+                fuse_out_header orep{sizeof(fuse_out_header), owner_err, own_u};
+                check(!filter.on_reply(reinterpret_cast<const uint8_t*>(&orep), sizeof(orep), rewritten),
+                      "owner mkdir reply untouched");
+            }
 
             if (bucket_nid == 310 || bucket_nid == 320) {
-                // FUSE_CREATE -> ENOENT
+                // FUSE_CREATE -> EACCES
                 std::vector<uint8_t> cr(sizeof(fuse_in_header) + sizeof(fuse_create_in) + strlen(hname) + 1, 0);
                 auto* crh = reinterpret_cast<fuse_in_header*>(cr.data());
                 crh->len = static_cast<uint32_t>(cr.size()); crh->opcode = FUSE_CREATE; crh->unique = next_unique++; crh->nodeid = bucket_nid; crh->uid = 10050;
                 memcpy(cr.data() + sizeof(fuse_in_header) + sizeof(fuse_create_in), hname, strlen(hname) + 1);
                 auto cr_dec = filter.on_request(cr.data(), cr.size());
-                check(cr_dec.synth_error && cr_dec.error_code == ENOENT, "bucket create hidden -> ENOENT");
+                check(cr_dec.synth_error && cr_dec.error_code == EACCES, "bucket create hidden -> EACCES");
 
-                // FUSE_SYMLINK -> ENOENT (<name>\0<target>\0)
+                // FUSE_SYMLINK -> EACCES (<name>\0<target>\0)
                 const char* target = "/tmp/x";
                 std::vector<uint8_t> sy(sizeof(fuse_in_header) + strlen(hname) + 1 + strlen(target) + 1, 0);
                 auto* syh = reinterpret_cast<fuse_in_header*>(sy.data());
@@ -460,15 +481,15 @@ static void test_media_fuse_protocol() {
                 memcpy(sy.data() + sizeof(fuse_in_header), hname, strlen(hname) + 1);
                 memcpy(sy.data() + sizeof(fuse_in_header) + strlen(hname) + 1, target, strlen(target) + 1);
                 auto sy_dec = filter.on_request(sy.data(), sy.size());
-                check(sy_dec.synth_error && sy_dec.error_code == ENOENT, "bucket symlink hidden -> ENOENT");
+                check(sy_dec.synth_error && sy_dec.error_code == EACCES, "bucket symlink hidden -> EACCES");
 
-                // FUSE_LINK -> ENOENT (fuse_link_in + <newname>\0)
+                // FUSE_LINK -> EACCES (fuse_link_in + <newname>\0)
                 std::vector<uint8_t> lk(sizeof(fuse_in_header) + sizeof(fuse_link_in) + strlen(hname) + 1, 0);
                 auto* lkh = reinterpret_cast<fuse_in_header*>(lk.data());
                 lkh->len = static_cast<uint32_t>(lk.size()); lkh->opcode = FUSE_LINK; lkh->unique = next_unique++; lkh->nodeid = bucket_nid; lkh->uid = 10050;
                 memcpy(lk.data() + sizeof(fuse_in_header) + sizeof(fuse_link_in), hname, strlen(hname) + 1);
                 auto lk_dec = filter.on_request(lk.data(), lk.size());
-                check(lk_dec.synth_error && lk_dec.error_code == ENOENT, "bucket link hidden -> ENOENT");
+                check(lk_dec.synth_error && lk_dec.error_code == EACCES, "bucket link hidden -> EACCES");
 
                 // FUSE_UNLINK & FUSE_RMDIR -> ENOENT
                 for (uint32_t rmop : {uint32_t(FUSE_UNLINK), uint32_t(FUSE_RMDIR)}) {
@@ -482,11 +503,11 @@ static void test_media_fuse_protocol() {
             }
         }
 
-        // FUSE_RENAME2 destination: Android/data (310) -> ENOENT, Android/media (300) -> EACCES
+        // FUSE_RENAME2 destination: Android/data (310) -> EACCES, Android/media (300) -> EACCES
         {
             const char* oldn = "src.tmp";
             const char* newn = "com.hidden.app";
-            for (const auto& [dst_nid, expected_err] : {std::pair<uint64_t, int32_t>{310, ENOENT}, {300, EACCES}}) {
+            for (const auto& [dst_nid, expected_err] : {std::pair<uint64_t, int32_t>{310, EACCES}, {300, EACCES}}) {
                 std::vector<uint8_t> rn(sizeof(fuse_in_header) + sizeof(fuse_rename2_in) + strlen(oldn) + 1 + strlen(newn) + 1, 0);
                 auto* rh = reinterpret_cast<fuse_in_header*>(rn.data());
                 rh->len = static_cast<uint32_t>(rn.size()); rh->opcode = FUSE_RENAME2; rh->unique = next_unique++; rh->nodeid = 999; rh->uid = 10050;
@@ -667,7 +688,7 @@ static void test_media_fuse_protocol() {
         auto ds = filter.on_request(rs.data(), rs.size());
         check(ds.synth_error && ds.error_code == ENOENT, "bpf scoped lookup -> ENOENT");
 
-        // Scoped FUSE_MKDIR on data/com.hidden.app and obb/com.hidden.app -> ENOENT
+        // Scoped FUSE_MKDIR on data/com.hidden.app and obb/com.hidden.app -> EACCES
         for (uint64_t bnid : {uint64_t(1002), uint64_t(1003)}) {
             const char* hname = "com.hidden.app";
             std::vector<uint8_t> mk(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(hname) + 1, 0);
@@ -679,7 +700,7 @@ static void test_media_fuse_protocol() {
             mh->uid = 10050;
             memcpy(mk.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), hname, strlen(hname) + 1);
             auto mdec = filter.on_request(mk.data(), mk.size());
-            check(mdec.synth_error && mdec.error_code == ENOENT, "bpf bucket mkdir hidden -> ENOENT");
+            check(mdec.synth_error && mdec.error_code == EACCES, "bpf bucket mkdir hidden -> EACCES");
         }
 
         // FUSE_READDIR | FUSE_POSTFILTER on data (1002) strips hidden entries
@@ -709,6 +730,28 @@ static void test_media_fuse_protocol() {
         }
         check(rnames.size() == 3 && rnames[0] == "." && rnames[1] == ".." && rnames[2] == "com.visible.app",
               "bpf readdir stripped hidden package");
+
+        // 9b) Tosya v12+ active (kShmFlagTosyaDirGuards): keep fuse-bpf attached on Android/data and Android/obb
+        //     while Android/media hiding remains active.
+        write_shm_flags(rw, kShmFlagTosyaDirGuards);
+        check(reader.tosya_dir_guards(), "shm tosya_dir_guards flag visible");
+        auto rd_tosya = make_bpf_lookup_req(230, 1001, 10060, "data");
+        check(!filter.on_request(rd_tosya.data(), rd_tosya.size()).synth_error, "tosya lookup data");
+        auto pd_tosya = make_bpf_lookup_reply(230, 1002, 0xD1);
+        check(!filter.on_reply(pd_tosya.data(), pd_tosya.size(), rewritten), "tosya keeps fuse-bpf on Android/data");
+        auto ro_tosya = make_bpf_lookup_req(231, 1001, 10060, "obb");
+        check(!filter.on_request(ro_tosya.data(), ro_tosya.size()).synth_error, "tosya lookup obb");
+        auto po_tosya = make_bpf_lookup_reply(231, 1003, 0xD2);
+        check(!filter.on_reply(po_tosya.data(), po_tosya.size(), rewritten), "tosya keeps fuse-bpf on Android/obb");
+        auto rm_tosya = make_lookup_req(232, 300, 10050, "com.hidden.app");
+        auto dm_tosya = filter.on_request(rm_tosya.data(), rm_tosya.size());
+        check(dm_tosya.synth_error && dm_tosya.error_code == ENOENT, "tosya keeps Android/media hiding active");
+
+        // Clear flag for subsequent tests; verify rules write preserves flags when set.
+        write_rules_to_shm(rw, {CallerRules{10050, {"com.hidden.app", "com.secret.tool"}}});
+        check(reader.tosya_dir_guards(), "write_rules_to_shm preserves flags");
+        write_shm_flags(rw, 0u);
+        check(!reader.tosya_dir_guards(), "shm tosya_dir_guards flag cleared");
     }
 
     // 10) Hot-reload shared memory removing com.hidden.app -> 10050 immediately allowed!
@@ -840,6 +883,50 @@ static void test_merge_with_budget_parity() {
     puts("PASS test_merge_with_budget_parity");
 }
 
+static void test_tosya_genl_version_parsing() {
+    auto build_reply = [](uint32_t family_version) -> std::vector<uint8_t> {
+        const char fam[] = "tosya";
+        const size_t attr_name_len = NLA_HDRLEN + sizeof(fam);
+        const size_t attr_name_aligned = NLA_ALIGN(attr_name_len);
+        const size_t attr_ver_len = NLA_HDRLEN + sizeof(uint32_t);
+        const size_t attr_ver_aligned = NLA_ALIGN(attr_ver_len);
+        const size_t total = NLMSG_HDRLEN + GENL_HDRLEN + attr_name_aligned + attr_ver_aligned;
+        std::vector<uint8_t> buf(total, 0);
+        nlmsghdr nl{};
+        nl.nlmsg_len = static_cast<uint32_t>(total);
+        nl.nlmsg_type = GENL_ID_CTRL;
+        memcpy(buf.data(), &nl, sizeof(nl));
+        genlmsghdr genl{};
+        genl.cmd = CTRL_CMD_NEWFAMILY;
+        genl.version = 1;
+        memcpy(buf.data() + NLMSG_HDRLEN, &genl, sizeof(genl));
+        nlattr an{};
+        an.nla_len = static_cast<uint16_t>(attr_name_len);
+        an.nla_type = CTRL_ATTR_FAMILY_NAME;
+        memcpy(buf.data() + NLMSG_HDRLEN + GENL_HDRLEN, &an, sizeof(an));
+        memcpy(buf.data() + NLMSG_HDRLEN + GENL_HDRLEN + NLA_HDRLEN, fam, sizeof(fam));
+        const size_t ver_off = NLMSG_HDRLEN + GENL_HDRLEN + attr_name_aligned;
+        nlattr av{};
+        av.nla_len = static_cast<uint16_t>(attr_ver_len);
+        av.nla_type = CTRL_ATTR_VERSION;
+        memcpy(buf.data() + ver_off, &av, sizeof(av));
+        memcpy(buf.data() + ver_off + NLA_HDRLEN, &family_version, sizeof(family_version));
+        return buf;
+    };
+
+    auto v11 = build_reply(11u);
+    hma_uid::TosyaStatus s11{hma_uid::TosyaProbe::present, hma_uid::parse_genl_family_version(v11.data(), v11.size())};
+    check(s11.version == 11u && !s11.has_dir_guards(), "tosya v11 has_dir_guards == false");
+
+    auto v12 = build_reply(12u);
+    hma_uid::TosyaStatus s12{hma_uid::TosyaProbe::present, hma_uid::parse_genl_family_version(v12.data(), v12.size())};
+    check(s12.version == 12u && s12.has_dir_guards(), "tosya v12 has_dir_guards == true");
+
+    check(hma_uid::parse_genl_family_version(nullptr, 0) == 0u, "tosya null buffer safe");
+    check(hma_uid::parse_genl_family_version(v12.data(), NLMSG_HDRLEN) == 0u, "tosya truncated buffer safe");
+    puts("PASS test_tosya_genl_version_parsing");
+}
+
 int main() {
     check(getuid() == 0, "run gap_fixes_host_test as root inside WSL");
     int hold[2], ready[2];
@@ -876,6 +963,7 @@ int main() {
     run_broker_case(10050, 10011, 10022, 99); // Tosya companion probe!
     puts("PASS broker_tosya_probe");
     test_media_fuse_protocol();
+    test_tosya_genl_version_parsing();
     test_merge_with_budget_parity();
 
     close(hold[1]);

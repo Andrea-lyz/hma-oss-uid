@@ -39,8 +39,10 @@ import org.frknkrc44.hma_oss.zygote.hook.AccessibilityHook
 import org.frknkrc44.hma_oss.zygote.hook.AccountManagerHook
 import org.frknkrc44.hma_oss.zygote.hook.ActivityHook
 import org.frknkrc44.hma_oss.zygote.hook.AppDataIsolationHook
+import org.frknkrc44.hma_oss.zygote.hook.AppOpsHook
 import org.frknkrc44.hma_oss.zygote.hook.BroadcastHook
 import org.frknkrc44.hma_oss.zygote.hook.ContentProviderHook
+import org.frknkrc44.hma_oss.zygote.hook.DeviceIdleHook
 import org.frknkrc44.hma_oss.zygote.hook.DpmHook
 import org.frknkrc44.hma_oss.zygote.hook.IFrameworkHook
 import org.frknkrc44.hma_oss.zygote.hook.ImmHook
@@ -59,6 +61,7 @@ import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget33
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget34
 import org.frknkrc44.hma_oss.zygote.hook.PmsPackageEventsHook
 import org.frknkrc44.hma_oss.zygote.hook.SyncManagerHook
+import org.frknkrc44.hma_oss.zygote.hook.SystemVisibilityHook
 import org.frknkrc44.hma_oss.zygote.hook.UsageStatsHook
 import org.frknkrc44.hma_oss.zygote.hook.ZygoteHook
 import org.frknkrc44.hma_oss.zygote.util.ActivityManagerUtils
@@ -370,6 +373,9 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         frameworkHooks.add(DpmHook())
         frameworkHooks.add(LauncherAppsHook())
         frameworkHooks.add(OplusHook())
+        frameworkHooks.add(AppOpsHook())
+        frameworkHooks.add(DeviceIdleHook())
+        frameworkHooks.add(SystemVisibilityHook())
         frameworkHooks.add(PmsHookPMN())
         frameworkHooks.add(AccountManagerHook())
 

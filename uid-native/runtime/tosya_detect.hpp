@@ -12,13 +12,53 @@ namespace hma_uid {
 
 enum class TosyaProbe { absent, present, denied };
 
+struct TosyaStatus {
+    TosyaProbe probe = TosyaProbe::absent;
+    uint32_t version = 0;
+
+    bool has_dir_guards() const noexcept {
+        return probe == TosyaProbe::present && version >= 12u;
+    }
+};
+
+// Parse CTRL_ATTR_VERSION from a Generic Netlink CTRL_CMD_NEWFAMILY reply.
+inline uint32_t parse_genl_family_version(const uint8_t* buf, size_t n) noexcept {
+    if (!buf || n < NLMSG_HDRLEN + GENL_HDRLEN) return 0u;
+    nlmsghdr nl{};
+    memcpy(&nl, buf, sizeof(nl));
+    if (nl.nlmsg_type != GENL_ID_CTRL || nl.nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) return 0u;
+    genlmsghdr genl{};
+    memcpy(&genl, buf + NLMSG_HDRLEN, sizeof(genl));
+    if (genl.cmd != CTRL_CMD_NEWFAMILY) return 0u;
+
+    const size_t msg_end = nl.nlmsg_len < n ? static_cast<size_t>(nl.nlmsg_len) : n;
+    size_t off = NLMSG_HDRLEN + GENL_HDRLEN;
+    while (off + NLA_HDRLEN <= msg_end) {
+        nlattr attr{};
+        memcpy(&attr, buf + off, sizeof(attr));
+        if (attr.nla_len < NLA_HDRLEN || static_cast<size_t>(attr.nla_len) > msg_end - off) break;
+        const uint16_t type = static_cast<uint16_t>(attr.nla_type & NLA_TYPE_MASK);
+        if (type == CTRL_ATTR_VERSION && attr.nla_len >= NLA_HDRLEN + sizeof(uint32_t)) {
+            uint32_t version = 0;
+            memcpy(&version, buf + off + NLA_HDRLEN, sizeof(version));
+            return version;
+        }
+        const size_t step = NLA_ALIGN(attr.nla_len);
+        if (step == 0 || step > msg_end - off) break;
+        off += step;
+    }
+    return 0u;
+}
+
 // Read-only Generic Netlink CTRL_CMD_GETFAMILY query for the "tosya" family.
 // Tosya hides from /sys/module and /proc/modules (kobject_del + list_del), so
 // probing its registered genl family is the reliable kernel-presence check.
-inline TosyaProbe probe_tosya_netlink() noexcept {
+inline TosyaStatus probe_tosya_netlink_status() noexcept {
+    TosyaStatus status{};
     int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_GENERIC);
     if (fd < 0) {
-        return (errno == EACCES || errno == EPERM) ? TosyaProbe::denied : TosyaProbe::absent;
+        status.probe = (errno == EACCES || errno == EPERM) ? TosyaProbe::denied : TosyaProbe::absent;
+        return status;
     }
 
     timeval tv{};
@@ -58,7 +98,8 @@ inline TosyaProbe probe_tosya_netlink() noexcept {
     if (sent != static_cast<ssize_t>(sizeof(req))) {
         const int err = errno;
         close(fd);
-        return (err == EACCES || err == EPERM) ? TosyaProbe::denied : TosyaProbe::absent;
+        status.probe = (err == EACCES || err == EPERM) ? TosyaProbe::denied : TosyaProbe::absent;
+        return status;
     }
 
     alignas(4) uint8_t buf[1024]{};
@@ -69,14 +110,22 @@ inline TosyaProbe probe_tosya_netlink() noexcept {
     close(fd);
 
     if (n < static_cast<ssize_t>(NLMSG_HDRLEN + GENL_HDRLEN)) {
-        return TosyaProbe::absent;
+        return status;
     }
     const auto* nl = reinterpret_cast<const nlmsghdr*>(buf);
     if (nl->nlmsg_type == NLMSG_ERROR || nl->nlmsg_type != GENL_ID_CTRL) {
-        return TosyaProbe::absent;
+        return status;
     }
     const auto* genl = reinterpret_cast<const genlmsghdr*>(buf + NLMSG_HDRLEN);
-    return genl->cmd == CTRL_CMD_NEWFAMILY ? TosyaProbe::present : TosyaProbe::absent;
+    if (genl->cmd == CTRL_CMD_NEWFAMILY) {
+        status.probe = TosyaProbe::present;
+        status.version = parse_genl_family_version(buf, static_cast<size_t>(n));
+    }
+    return status;
+}
+
+inline TosyaProbe probe_tosya_netlink() noexcept {
+    return probe_tosya_netlink_status().probe;
 }
 
 } // namespace hma_uid
