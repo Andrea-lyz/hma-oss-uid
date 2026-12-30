@@ -34,7 +34,7 @@ void paused(int tid,const char* reason) {
 bool is_allowed_caller_uid(uint32_t uid) noexcept {
     const uint32_t app_id = uid % 100000u;
     return (app_id >= 10000u && app_id <= 19999u) ||
-           (app_id >= 99000u && app_id <= 99999u);
+           (app_id >= 90000u && app_id <= 99999u);
 }
 
 bool cached_tosya_present() noexcept {

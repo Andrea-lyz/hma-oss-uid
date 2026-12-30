@@ -101,7 +101,7 @@ bool read_rules(int uid, const char* nice_name, std::vector<uint32_t>& result,
     if (!have_boot) return false;
 
     const uint32_t app_id = uint32_t(uid) % 100000u;
-    const bool is_isolated = app_id >= 99000u && app_id <= 99999u;
+    const bool is_isolated = app_id >= 90000u && app_id <= 99999u;
     const uint32_t user_id = uint32_t(uid) / 100000u;
 
     DIR* directory = opendir("/data/misc");
@@ -202,7 +202,7 @@ void HmaUidFilter::prepare(zygisk::Api* api, int uid, const char* nice_name) noe
     if (uid < 0) return;
     const uint32_t app_id = uint32_t(uid) % 100000u;
     const bool is_normal = app_id >= 10000u && app_id <= 19999u;
-    const bool is_isolated = app_id >= 99000u && app_id <= 99999u;
+    const bool is_isolated = app_id >= 90000u && app_id <= 99999u;
     if (!is_normal && !is_isolated) return;
     if (api->getFlags() & zygisk::PROCESS_GRANTED_ROOT) return;
     try {
