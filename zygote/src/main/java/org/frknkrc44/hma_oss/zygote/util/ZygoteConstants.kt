@@ -49,6 +49,7 @@ object ZygoteConstants {
     const val OPLUS_ACTIVITY_MANAGER_ENHANCE_CLASS = "com.android.server.am.OplusActivityManagerServiceEnhance"
     const val OPLUS_PACKAGE_MANAGER_ENHANCE_CLASS = "com.android.server.pm.OplusPackageManagerServiceEnhance"
     const val OPLUS_ACCESS_CONTROL_SERVICE_CLASS = "com.android.server.wm.OplusAccessControlManagerService"
+    const val OPLUS_SECURITY_PERMISSION_SERVICE_CLASS = "com.android.server.oplus.SecurityPermissionService"
     const val APP_OPS_SERVICE_CLASS = "com.android.server.appop.AppOpsService"
     const val DEVICE_IDLE_BINDER_SERVICE_CLASS = $$"com.android.server.DeviceIdleController$BinderService"
     const val MEDIA_METRICS_BINDER_SERVICE_CLASS = $$"com.android.server.media.metrics.MediaMetricsManagerService$BinderService"

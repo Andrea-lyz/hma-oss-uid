@@ -71,6 +71,7 @@ class ContentProviderHook : IFrameworkHook {
             "allow_notification_applist_v3",
             "key_ongoing_app_list",
             "edge_lighting_recommend_app_list",
+            "vivo_rms_active_request_reason",
         )
 
         val defaultSecureSemicolonKeys = setOf(

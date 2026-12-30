@@ -11,9 +11,15 @@ import org.frknkrc44.hma_oss.zygote.util.ZLUtils.getArgument
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.OPLUS_ACCESS_CONTROL_SERVICE_CLASS
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.OPLUS_ACTIVITY_MANAGER_ENHANCE_CLASS
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.OPLUS_PACKAGE_MANAGER_ENHANCE_CLASS
+import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.OPLUS_SECURITY_PERMISSION_SERVICE_CLASS
 
 class OplusHook : PmsHookTargetBase() {
     override val TAG = "OplusHook"
+
+    private companion object {
+        // OplusPermissionManager.INVALID_RES returned by queryPermissionAsUser for unknown packages
+        const val OPLUS_PERMISSION_INVALID_RES = 3
+    }
 
     private fun hasClass(className: String): Boolean = runCatching {
         SystemServerHook.classLoader.loadClass(className)
@@ -24,7 +30,8 @@ class OplusHook : PmsHookTargetBase() {
         val hasAms = hasClass(OPLUS_ACTIVITY_MANAGER_ENHANCE_CLASS)
         val hasPms = hasClass(OPLUS_PACKAGE_MANAGER_ENHANCE_CLASS)
         val hasAccessControl = hasClass(OPLUS_ACCESS_CONTROL_SERVICE_CLASS)
-        if (!hasAms && !hasPms && !hasAccessControl) {
+        val hasSecurityPermission = hasClass(OPLUS_SECURITY_PERMISSION_SERVICE_CLASS)
+        if (!hasAms && !hasPms && !hasAccessControl && !hasSecurityPermission) {
             logD(TAG) { "OPlus framework classes not present, skipping" }
             return
         }
@@ -125,6 +132,28 @@ class OplusHook : PmsHookTargetBase() {
                     }
                 }
             }
+
+            if (hasSecurityPermission) {
+                hookBeforePackage(OPLUS_SECURITY_PERMISSION_SERVICE_CLASS, "queryPackagePermissionsAsUser", 2, null)
+                hookBeforePackage(
+                    OPLUS_SECURITY_PERMISSION_SERVICE_CLASS,
+                    "queryPermissionAsUser",
+                    3,
+                    OPLUS_PERMISSION_INVALID_RES,
+                )
+                hookBeforePackage(OPLUS_SECURITY_PERMISSION_SERVICE_CLASS, "readRecommendPermissions", 1, null)
+                hookBeforePackage(OPLUS_SECURITY_PERMISSION_SERVICE_CLASS, "readRecommendPermissionsAsUser", 2, null)
+                hookBeforePackageLambda(
+                    OPLUS_SECURITY_PERMISSION_SERVICE_CLASS,
+                    "getBackgroundLocationUsage",
+                    2,
+                ) { HashMap<Any?, Any?>() }
+                hookBeforePackageLambda(
+                    OPLUS_SECURITY_PERMISSION_SERVICE_CLASS,
+                    "getPermissionFlagsForPackageAsUser",
+                    3,
+                ) { HashMap<Any?, Any?>() }
+            }
         }
     }
 
@@ -146,6 +175,28 @@ class OplusHook : PmsHookTargetBase() {
                 { frame.getArgument(1) as? String },
                 { getPackagesForUidLocal(it) },
                 valueForHiding,
+            )
+        }
+    }
+
+    private fun hookBeforePackageLambda(
+        className: String,
+        methodName: String,
+        argCount: Int,
+        valueFactory: () -> Any?,
+    ) {
+        hooker.hookBefore(
+            arrayOf(className),
+            arrayOf(methodName),
+            argCount,
+        ) { name, frame, hookData ->
+            applyPackageHidingLambda(
+                name,
+                hookData,
+                { Binder.getCallingUid() },
+                { frame.getArgument(1) as? String },
+                { getPackagesForUidLocal(it) },
+                valueFactory,
             )
         }
     }
