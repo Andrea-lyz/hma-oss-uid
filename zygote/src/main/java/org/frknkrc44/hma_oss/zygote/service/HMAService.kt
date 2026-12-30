@@ -781,14 +781,67 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
             }
 
             val apps = ArrayList<FastUidHideIndex.AppRecord>()
+            var extraRecords = 0
             binderLocalScope {
-                for (user in UserManagerUtils.userIds) {
+                val userIds = UserManagerUtils.userIds
+                val seenPackages = HashSet<String>()
+                val seenAppIds = BooleanArray(FastUidHideIndex.APP_ID_RANGE)
+                var maxAppId = FastUidHideIndex.FIRST_APP_ID
+
+                fun recordApp(uid: Int, pkg: String, isExtra: Boolean) {
+                    if (uid < 0 || pkg.isEmpty()) return
+                    apps.add(FastUidHideIndex.AppRecord(uid, pkg))
+                    seenPackages.add(pkg)
+                    val appId = uid % 100000
+                    if (appId in FastUidHideIndex.FIRST_APP_ID..FastUidHideIndex.LAST_APP_ID) {
+                        seenAppIds[appId - FastUidHideIndex.FIRST_APP_ID] = true
+                        if (appId > maxAppId) maxAppId = appId
+                    }
+                    if (isExtra) extraRecords++
+                }
+
+                for (user in userIds) {
                     val list = pms.getInstalledApplicationsCompat(
                         PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong(),
                         user,
                     )
                     for (app in list) {
-                        apps.add(FastUidHideIndex.AppRecord(app.uid, app.packageName))
+                        recordApp(app.uid, app.packageName, isExtra = false)
+                    }
+                }
+
+                // Supplement OEM-filtered packages omitted by getInstalledApplications (e.g. ColorOS regservice).
+                val allPackages = runCatching { pms.allPackages }.getOrNull().orEmpty()
+                for (pkg in allPackages) {
+                    if (pkg.isEmpty() || pkg in seenPackages) continue
+                    for (user in userIds) {
+                        val uid = runCatching {
+                            pms.getPackageInfoCompat(
+                                pkg,
+                                PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong(),
+                                user,
+                            )?.applicationInfo?.uid
+                        }.getOrNull()
+                        if (uid != null && uid >= 0) {
+                            recordApp(uid, pkg, isExtra = true)
+                        }
+                    }
+                }
+
+                // Gap scan catches any remaining appId omitted by both getInstalledApplications and allPackages.
+                val upperAppId = minOf(FastUidHideIndex.LAST_APP_ID, maxAppId + 256)
+                for (appId in FastUidHideIndex.FIRST_APP_ID..upperAppId) {
+                    if (seenAppIds[appId - FastUidHideIndex.FIRST_APP_ID]) continue
+                    for (user in userIds) {
+                        val uid = user * 100000 + appId
+                        val pkgs = runCatching { pms.getPackagesForUid(uid) }.getOrNull()
+                        if (!pkgs.isNullOrEmpty()) {
+                            for (pkg in pkgs) {
+                                if (!pkg.isNullOrEmpty()) {
+                                    recordApp(uid, pkg, isExtra = true)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -804,7 +857,8 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
             if (version == fastUidRebuildVersion.get()) {
                 dataHolder.fastUidIndex = built
                 val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
-                logI(TAG) { "Fast UID index built: ${built.callerCount} caller UIDs in ${elapsedMs}ms" }
+                val extraSuffix = if (extraRecords > 0) " (+$extraRecords extra)" else ""
+                logI(TAG) { "Fast UID index built: ${built.callerCount} caller UIDs$extraSuffix in ${elapsedMs}ms" }
             }
         } catch (cause: Throwable) {
             logW(TAG, cause) { "Failed to rebuild fast UID index, falling back to AppsFilter hook" }
