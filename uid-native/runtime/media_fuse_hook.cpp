@@ -30,7 +30,9 @@ namespace {
 constexpr const char* kTag = "HMA-MediaFUSE";
 
 using ReadFn = ssize_t (*)(int, void*, size_t);
+using ReadChkFn = ssize_t (*)(int, void*, size_t, size_t);
 using WriteFn = ssize_t (*)(int, const void*, size_t);
+using WriteChkFn = ssize_t (*)(int, const void*, size_t, size_t);
 using WritevFn = ssize_t (*)(int, const struct iovec*, int);
 using CloseFn = int (*)(int);
 using IoctlFn = int (*)(int, int, ...);
@@ -56,7 +58,9 @@ std::mutex g_fd_mu;
 std::unordered_map<int, bool> g_fd_cache;
 
 ReadFn g_orig_read = nullptr;
+ReadChkFn g_orig_read_chk = nullptr;
 WriteFn g_orig_write = nullptr;
+WriteChkFn g_orig_write_chk = nullptr;
 WritevFn g_orig_writev = nullptr;
 CloseFn g_orig_close = nullptr;
 IoctlFn g_orig_ioctl = nullptr;
@@ -128,6 +132,31 @@ ssize_t hooked_read(int fd, void* buf, size_t count) {
     }
 }
 
+ssize_t hooked_read_chk(int fd, void* buf, size_t count, size_t buf_size) {
+    auto do_read = [&]() -> ssize_t {
+        if (g_orig_read_chk) return g_orig_read_chk(fd, buf, count, buf_size);
+        ReadFn r = g_orig_read ? g_orig_read : ::read;
+        return r(fd, buf, count);
+    };
+    if (!g_shm_reader.attached() || !check_is_fuse_fd(fd)) {
+        return do_read();
+    }
+    const size_t safe_cap = count <= buf_size ? count : buf_size;
+    if (const size_t synth = g_filter.pop_synthetic_forget(buf, safe_cap); synth > 0) {
+        return static_cast<ssize_t>(synth);
+    }
+    for (;;) {
+        const ssize_t n = do_read();
+        if (n <= 0) return n;
+        const auto dec = g_filter.on_request(buf, static_cast<size_t>(n));
+        if (!dec.synth_error) return n;
+        reply_fuse_error(fd, dec.unique, dec.error_code);
+        if (const size_t synth = g_filter.pop_synthetic_forget(buf, safe_cap); synth > 0) {
+            return static_cast<ssize_t>(synth);
+        }
+    }
+}
+
 ssize_t hooked_writev(int fd, const struct iovec* iov, int iovcnt) {
     WritevFn wv = g_orig_writev ? g_orig_writev : ::writev;
     if (!g_shm_reader.attached() || !iov || iovcnt <= 0 || !check_is_fuse_fd(fd)) {
@@ -178,6 +207,23 @@ ssize_t hooked_write(int fd, const void* buf, size_t count) {
         return w(fd, buf, count);
     }
     const ssize_t rc = w(fd, rewritten.data(), rewritten.size());
+    return (rc == static_cast<ssize_t>(rewritten.size())) ? static_cast<ssize_t>(count) : rc;
+}
+
+ssize_t hooked_write_chk(int fd, const void* buf, size_t count, size_t buf_size) {
+    auto do_write = [&](const void* ptr, size_t len, size_t cap) -> ssize_t {
+        if (g_orig_write_chk) return g_orig_write_chk(fd, ptr, len, cap);
+        WriteFn w = g_orig_write ? g_orig_write : ::write;
+        return w(fd, ptr, len);
+    };
+    if (!g_shm_reader.attached() || !buf || count < sizeof(fuse_out_header) || count > 131072u || !check_is_fuse_fd(fd)) {
+        return do_write(buf, count, buf_size);
+    }
+    std::vector<uint8_t> rewritten;
+    if (!g_filter.on_reply(static_cast<const uint8_t*>(buf), count, rewritten)) {
+        return do_write(buf, count, buf_size);
+    }
+    const ssize_t rc = do_write(rewritten.data(), rewritten.size(), rewritten.size());
     return (rc == static_cast<ssize_t>(rewritten.size())) ? static_cast<ssize_t>(count) : rc;
 }
 
@@ -299,8 +345,10 @@ int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
 
     GotTarget targets[] = {
         {"read", reinterpret_cast<void*>(hooked_read), reinterpret_cast<void**>(&g_orig_read)},
+        {"__read_chk", reinterpret_cast<void*>(hooked_read_chk), reinterpret_cast<void**>(&g_orig_read_chk)},
         {"writev", reinterpret_cast<void*>(hooked_writev), reinterpret_cast<void**>(&g_orig_writev)},
         {"write", reinterpret_cast<void*>(hooked_write), reinterpret_cast<void**>(&g_orig_write)},
+        {"__write_chk", reinterpret_cast<void*>(hooked_write_chk), reinterpret_cast<void**>(&g_orig_write_chk)},
         {"close", reinterpret_cast<void*>(hooked_close), reinterpret_cast<void**>(&g_orig_close)},
         {"ioctl", reinterpret_cast<void*>(hooked_ioctl), reinterpret_cast<void**>(&g_orig_ioctl)},
     };
