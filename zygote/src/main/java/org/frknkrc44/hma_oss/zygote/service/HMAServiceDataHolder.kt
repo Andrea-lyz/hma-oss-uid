@@ -14,7 +14,14 @@ class HMAServiceDataHolder {
         val installerCount: AtomicInteger = AtomicInteger(0),
         val settingsCount: AtomicInteger = AtomicInteger(0),
         val othersCount: AtomicInteger = AtomicInteger(0),
-    )
+    ) {
+        fun resetAndGetSum(): Int =
+            packageManagerCount.getAndSet(0) +
+                activityLaunchCount.getAndSet(0) +
+                installerCount.getAndSet(0) +
+                settingsCount.getAndSet(0) +
+                othersCount.getAndSet(0)
+    }
 
     private data class UidEntry(val caller: String, val queries: MutableSet<String>)
 
@@ -44,16 +51,19 @@ class HMAServiceDataHolder {
         atomicFilterCounts.computeIfAbsent(caller) { AtomicFilterCount() }.packageManagerCount
 
     fun loadFilterHolder(holder: FilterHolder) {
-        atomicFilterCounts.clear()
+        for ((caller, count) in atomicFilterCounts) {
+            if (caller !in holder.filterCounts) {
+                count.resetAndGetSum()
+            }
+        }
         var total = 0
         for ((caller, count) in holder.filterCounts) {
-            atomicFilterCounts[caller] = AtomicFilterCount(
-                packageManagerCount = AtomicInteger(count.packageManagerCount),
-                activityLaunchCount = AtomicInteger(count.activityLaunchCount),
-                installerCount = AtomicInteger(count.installerCount),
-                settingsCount = AtomicInteger(count.settingsCount),
-                othersCount = AtomicInteger(count.othersCount),
-            )
+            val target = atomicFilterCounts.computeIfAbsent(caller) { AtomicFilterCount() }
+            target.packageManagerCount.set(count.packageManagerCount)
+            target.activityLaunchCount.set(count.activityLaunchCount)
+            target.installerCount.set(count.installerCount)
+            target.settingsCount.set(count.settingsCount)
+            target.othersCount.set(count.othersCount)
             total += count.totalCount
         }
         totalFilterCountAtomic.set(total)
@@ -140,11 +150,7 @@ class HMAServiceDataHolder {
         while (it.hasNext()) {
             val (key, count) = it.next()
             if (!keys.contains(key)) {
-                removedTotal += count.packageManagerCount.get() +
-                    count.activityLaunchCount.get() +
-                    count.installerCount.get() +
-                    count.settingsCount.get() +
-                    count.othersCount.get()
+                removedTotal += count.resetAndGetSum()
                 it.remove()
             }
         }
@@ -154,19 +160,30 @@ class HMAServiceDataHolder {
     }
 
     fun clearFilterCounts() {
-        atomicFilterCounts.clear()
-        totalFilterCountAtomic.set(0)
+        var cleared = 0
+        for (count in atomicFilterCounts.values) {
+            cleared += count.resetAndGetSum()
+        }
+        if (cleared != 0) {
+            totalFilterCountAtomic.addAndGet(-cleared)
+        }
     }
 
     fun getDetailedFilterStats(): String {
         val snapshot = FilterHolder()
         for ((caller, count) in atomicFilterCounts) {
+            val pm = count.packageManagerCount.get()
+            val al = count.activityLaunchCount.get()
+            val ins = count.installerCount.get()
+            val set = count.settingsCount.get()
+            val oth = count.othersCount.get()
+            if (pm == 0 && al == 0 && ins == 0 && set == 0 && oth == 0) continue
             snapshot.filterCounts[caller] = FilterHolder.FilterCount(
-                packageManagerCount = count.packageManagerCount.get(),
-                activityLaunchCount = count.activityLaunchCount.get(),
-                installerCount = count.installerCount.get(),
-                settingsCount = count.settingsCount.get(),
-                othersCount = count.othersCount.get(),
+                packageManagerCount = pm,
+                activityLaunchCount = al,
+                installerCount = ins,
+                settingsCount = set,
+                othersCount = oth,
             )
         }
         return snapshot.toString()

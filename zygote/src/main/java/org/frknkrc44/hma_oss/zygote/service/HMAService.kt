@@ -691,10 +691,9 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
             config.set(newConfig)
             if (!newConfig.uidFilterEnabled || newConfig.uidFilterRevision != 3) uidPublisher.disableImmediately()
-            scheduleFastUidIndexRebuild(invalidateFirst = false)
-
-            // remove filter counts for apps if they are not in config
+            // remove filter counts for apps if they are not in config before rebuilding fast index
             dataHolder.removeFilterCountsNotIn(newConfig.scope.keys)
+            scheduleFastUidIndexRebuild(invalidateFirst = false)
 
             logD(TAG) { "Config synced" }
         } catch (cause: Throwable) {
