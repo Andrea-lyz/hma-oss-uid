@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ext/zygisk.hpp"
+#include "media_fuse_hook.hpp"
 #include "uid_filter.hpp"
 
 class ZygoteLoaderModule : public zygisk::ModuleBase {
@@ -29,4 +30,5 @@ private:
     JNIEnv *env = nullptr;
     jclass entrypoint = nullptr;
     HmaUidFilter uidFilter;
+    HmaMediaFuseHook mediaFuseHook;
 };

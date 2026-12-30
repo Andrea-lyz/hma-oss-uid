@@ -1,15 +1,21 @@
 // Adapted from longze777/UID- 32b9924 (Apache-2.0). See UID-LICENSE.
 #include "uid_notification.hpp"
 #include "fork_events.hpp"
+#include "media_scope_shm.hpp"
+#include "tosya_detect.hpp"
 #include <sys/ioctl.h>
 #include <sys/uio.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <map>
 #include <memory>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <time.h>
 #include "uid_listener_compat.hpp"
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -24,12 +30,41 @@ void paused(int tid,const char* reason) {
     fprintf(stderr,"HMA-UID tid=%d filtering paused: %s\n",tid,reason);
 #endif
 }
+
+bool is_allowed_caller_uid(uint32_t uid) noexcept {
+    const uint32_t app_id = uid % 100000u;
+    return (app_id >= 10000u && app_id <= 19999u) ||
+           (app_id >= 99000u && app_id <= 99999u);
+}
+
+bool cached_tosya_present() noexcept {
+    static std::atomic<uint64_t> last_ms{0};
+    static std::atomic<int> cached{-1};
+    timespec ts{};
+    uint64_t now_ms = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        now_ms = uint64_t(ts.tv_sec) * 1000ULL + uint64_t(ts.tv_nsec) / 1000000ULL;
+    }
+    const uint64_t prev = last_ms.load(std::memory_order_acquire);
+    const int val = cached.load(std::memory_order_acquire);
+    if (val >= 0 && now_ms != 0 && prev != 0 && now_ms - prev < 3000ULL) {
+        return val != 0;
+    }
+    const bool present = hma_uid::probe_tosya_netlink() == hma_uid::TosyaProbe::present;
+    cached.store(present ? 1 : 0, std::memory_order_release);
+    last_ms.store(now_ms, std::memory_order_release);
+    return present;
+}
+
 using Program=std::vector<sock_filter>;
 struct Policy { std::shared_ptr<const Program> program;std::shared_ptr<ListenerCarrier> listener; };
 using Policies=std::vector<Policy>;
 struct State {
+    int tgid=-1;
     int count=-1,tracer=-1;
     std::shared_ptr<const Program> pending;
+    std::shared_ptr<const Policies> pendingSync;
+    int pendingSyncCount=-1;
     Policies installed;
 };
 struct Identity {int tgid=-1,uid=-1,count=-1,tracer=-1;};
@@ -114,6 +149,16 @@ class Session {
     bool hidden(const seccomp_data& call)const {
         return std::find(hidden_.begin(),hidden_.end(),uint32_t(call.args[1]))!=hidden_.end();
     }
+    static bool is_uid_probe(const seccomp_data& call) noexcept {
+        if(call.nr==__NR_getpriority||call.nr==__NR_setpriority) {
+            return uint32_t(call.args[0])==PRIO_USER;
+        }
+        if(call.nr==__NR_ioprio_set) {
+            return uint32_t(call.args[0])==hma_uid::kIoprioWhoUser &&
+                   hma_uid::ioprio_unpriv_valid(uint32_t(call.args[2]));
+        }
+        return false;
+    }
     void reply(uint64_t id,int error=0,int64_t value=0,uint32_t flags=0) {
         seccomp_notif_resp r{};r.id=id;r.error=error;r.val=value;r.flags=flags;
         int sent;do{sent=ioctl(listener_,SECCOMP_IOCTL_NOTIF_SEND,&r);}while(sent<0&&errno==EINTR);
@@ -187,7 +232,7 @@ class Session {
                ((r.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE)&&(r.error||r.val))){result(response,-EINVAL);return true;}
             auto p=pending_.find(r.id);
             if(p==pending_.end()||p->second.listener!=c||!p->second.received||!valid(r.id)){result(response,-ENOENT);return true;}
-            if((r.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE)&&hidden(p->second.request.data)){r.flags=0;r.error=-ESRCH;}
+            if((r.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE)&&is_uid_probe(p->second.request.data)&&hidden(p->second.request.data)){r.flags=0;r.error=-ESRCH;}
             int sent;do{sent=ioctl(listener_,SECCOMP_IOCTL_NOTIF_SEND,&r);}while(sent<0&&errno==EINTR);
             result(response,sent?-errno:0);pending_.erase(p);return true;
         }
@@ -242,7 +287,9 @@ class Session {
                 if(parent==states_.end())return false;
                 // Snapshot the actual creating thread, not the process leader.
                 // Immutable programs are shared; each child gets its own list.
-                State child=parent->second;states_[event.tid]=std::move(child);
+                State child=parent->second;
+                child.tgid=-1; // Re-read on demand if process forked vs thread cloned.
+                states_[event.tid]=std::move(child);
                 watches_.erase(event.tid);
             } else {states_.erase(event.tid);watches_.erase(event.tid);}
         }
@@ -251,11 +298,64 @@ class Session {
         return true;
     }
     bool settle(int tid,State& state) {
+        if(state.pendingSync) {
+            Identity now;if(!status(tid,now))return false;
+            if(now.count==state.pendingSyncCount) {
+                state.installed=*state.pendingSync;
+            } else if(now.count!=state.count) {
+                return false;
+            }
+            state.pendingSync.reset();
+            state.pendingSyncCount=-1;
+            state.count=now.count;
+            state.tracer=now.tracer;
+            state.tgid=now.tgid;
+        }
         if(!state.pending)return true;
         Identity now;if(!status(tid,now))return false;
         if(now.count==state.count+1)state.installed.push_back({state.pending,{}});
         else if(now.count!=state.count)return false;
-        state.pending.reset();state.count=now.count;state.tracer=now.tracer;return true;
+        state.pending.reset();state.count=now.count;state.tracer=now.tracer;state.tgid=now.tgid;return true;
+    }
+    void stage_tsync_for_tgid(int tgid,const State& caller_state,const std::shared_ptr<Program>& copy,int expected_count) {
+        auto synced=std::make_shared<Policies>(caller_state.installed);
+        synced->push_back({copy,{}});
+        // Discover all current sibling threads in /proc/<tgid>/task so threads
+        // created before this TSYNC also receive the synchronized filter state.
+        char task_dir[64];
+        snprintf(task_dir,sizeof(task_dir),"/proc/%d/task",tgid);
+        DIR* dir=opendir(task_dir);
+        std::vector<int> siblings;
+        if(dir) {
+            while(auto* e=readdir(dir)) {
+                char* end=nullptr;
+                long tid=strtol(e->d_name,&end,10);
+                if(!*end&&tid>0&&tid<=INT_MAX)siblings.push_back(int(tid));
+            }
+            closedir(dir);
+        }
+        for(int sib:siblings) {
+            auto it=states_.find(sib);
+            Identity sib_id{};
+            if(!status(sib,sib_id)||sib_id.tgid!=tgid)continue;
+            if(it==states_.end()) {
+                State created;
+                created.tgid=tgid;
+                created.count=sib_id.count;
+                created.tracer=sib_id.tracer;
+                created.installed=caller_state.installed;
+                it=states_.emplace(sib,std::move(created)).first;
+            } else {
+                // Settle any prior single-thread pending install before staging TSYNC.
+                if(!settle(sib,it->second))continue;
+                it->second.tgid=tgid;
+                it->second.count=sib_id.count;
+                it->second.tracer=sib_id.tracer;
+            }
+            it->second.pending.reset();
+            it->second.pendingSync=synced;
+            it->second.pendingSyncCount=expected_count;
+        }
     }
     bool respond(const seccomp_notif& request,seccomp_notif_resp& response) {
         if(!births())return false;
@@ -266,13 +366,8 @@ class Session {
         const bool prctl_install=call.nr==__NR_prctl&&uint32_t(call.args[0])==PR_SET_SECCOMP&&uint32_t(call.args[1])==SECCOMP_MODE_FILTER;
         const bool seccomp_install=call.nr==__NR_seccomp&&uint32_t(call.args[0])==SECCOMP_SET_MODE_FILTER;
         if(prctl_install||seccomp_install) {
-            // Do not invent a per-thread interpretation of a synchronized policy.
-            if(seccomp_install&&(call.args[1]&SECCOMP_FILTER_FLAG_TSYNC)) {
-                paused(request.pid,"synchronized app policy; preserving kernel semantics");
-                return false;
-            }
             Identity now;if(!status(request.pid,now))return false;
-            state.count=now.count;state.tracer=now.tracer;
+            state.tgid=now.tgid;state.count=now.count;state.tracer=now.tracer;
             sock_fprog program{};
             // Invalid pointers/lengths retain the kernel's own rejection.
             if(!read_memory(request.pid,call.args[2],&program,sizeof(program))) {
@@ -285,6 +380,15 @@ class Session {
                 if(errno==EPERM||errno==EACCES||errno==ENOSYS)return false;
                 return true;
             }
+            if(seccomp_install&&(call.args[1]&SECCOMP_FILTER_FLAG_TSYNC)) {
+                // Track thread-group synchronized install instead of failing open.
+                // If kernel rejects TSYNC (divergent sibling or EBUSY), settle() sees
+                // unchanged Seccomp_filters counts and discards pendingSync safely.
+                if(!(call.args[1]&SECCOMP_FILTER_FLAG_NEW_LISTENER)) {
+                    stage_tsync_for_tgid(now.tgid,state,copy,now.count+1);
+                }
+                return true;
+            }
             if(seccomp_install&&call.args[1]==SECCOMP_FILTER_FLAG_NEW_LISTENER&&new_listener(request,response,state,copy))return true;
             state.pending=std::move(copy);return true;
         }
@@ -293,7 +397,7 @@ class Session {
             // before the new task can send its first notification.
             return watch(request.pid);
         }
-        if(call.nr!=__NR_getpriority)return true;
+        if(!is_uid_probe(call))return true;
         uint32_t action=SECCOMP_RET_ALLOW;std::shared_ptr<ListenerCarrier> carrier;
         for(auto program=state.installed.rbegin();program!=state.installed.rend();++program) {
             uint32_t result;if(!evaluate(*program->program,call,result))return false;
@@ -377,10 +481,20 @@ void companion(int client) {
     try {
         Hello hello{};ucred peer{};socklen_t length=sizeof(peer);
         constexpr uint32_t firstAppId=10000, lastAppId=19999;
-        if(!transfer(client,&hello,sizeof(hello),false)||hello.version!=3||hello.uid%100000<firstAppId||hello.uid%100000>lastAppId)return;
-        // Reject impossible lengths before allocation. Every other app UID in this user is valid.
-        if(hello.hiddenCount>lastAppId-firstAppId)return;
+        if(!transfer(client,&hello,sizeof(hello),false))return;
         if(getsockopt(client,SOL_SOCKET,SO_PEERCRED,&peer,&length)||(peer.pid!=int(hello.pid)&&peer.uid!=0))return;
+        if(hello.version==kVersionTosyaProbe) {
+            char answer=cached_tosya_present()?'Y':'N';
+            transfer(client,&answer,1,true);
+            return;
+        }
+        if(hello.version==kVersionMediaShm) {
+            hma_uid::media_shm::serve_media_companion(client,hello.pid);
+            return;
+        }
+        if(hello.version!=kVersionUidBroker||!is_allowed_caller_uid(hello.uid))return;
+        // Reject impossible lengths before allocation. Every other app UID in this user is valid.
+        if(hello.hiddenCount>lastAppId-firstAppId+1u)return;
         Identity identity;if(!status(hello.tid,identity)||identity.tgid!=int(hello.pid)||(identity.uid!=0&&identity.uid!=int(hello.uid)))return;
         std::vector<uint32_t> hidden(hello.hiddenCount);
         if(!hidden.empty()&&!transfer(client,hidden.data(),hidden.size()*sizeof(uint32_t),false))return;
