@@ -28,7 +28,7 @@ namespace hma_uid::media_shm {
 
 constexpr uint32_t kShmMagic = 0x484D414Du; // "HMAM"
 constexpr uint32_t kShmVersion = 1u;
-constexpr size_t kShmTotalBytes = 1024u * 1024u; // 1 MiB
+constexpr size_t kShmTotalBytes = 4u * 1024u * 1024u; // 4 MiB (2 MiB/slot)
 constexpr size_t kHeaderBytes = 64u;
 constexpr size_t kSlotBytes = (kShmTotalBytes - kHeaderBytes) / 2u;
 

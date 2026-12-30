@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -208,6 +209,9 @@ struct GotTarget {
 };
 
 bool replace_got_slot(void** slot, void* replacement, void** original_out) noexcept {
+    if (!slot || !replacement) return false;
+    void* current = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (current == replacement) return false; // already patched
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return false;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
@@ -215,17 +219,15 @@ bool replace_got_slot(void** slot, void* replacement, void** original_out) noexc
     if (mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), PROT_READ | PROT_WRITE) != 0) {
         return false;
     }
-    if (original_out && *original_out == nullptr) {
-        *original_out = *slot;
+    if (original_out && *original_out == nullptr && current != replacement) {
+        *original_out = current;
     }
     __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
     mprotect(reinterpret_cast<void*>(page), static_cast<size_t>(page_size), PROT_READ);
     return true;
 }
 
-int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
-    if (!info || !info->dlpi_name || !strstr(info->dlpi_name, "libfuse_jni.so")) return 0;
-
+int patch_elf_got(struct dl_phdr_info* info, GotTarget* targets, size_t target_count) noexcept {
     const ElfW(Addr) base = info->dlpi_addr;
     const ElfW(Dyn)* dyn = nullptr;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
@@ -256,14 +258,6 @@ int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
     }
     if (!symtab || !strtab) return 0;
 
-    GotTarget targets[] = {
-        {"read", reinterpret_cast<void*>(hooked_read), reinterpret_cast<void**>(&g_orig_read)},
-        {"writev", reinterpret_cast<void*>(hooked_writev), reinterpret_cast<void**>(&g_orig_writev)},
-        {"write", reinterpret_cast<void*>(hooked_write), reinterpret_cast<void**>(&g_orig_write)},
-        {"close", reinterpret_cast<void*>(hooked_close), reinterpret_cast<void**>(&g_orig_close)},
-        {"ioctl", reinterpret_cast<void*>(hooked_ioctl), reinterpret_cast<void**>(&g_orig_ioctl)},
-    };
-
     int patched = 0;
     auto scan_table = [&](const ElfW(Rela)* table, size_t bytes) {
         if (!table || bytes == 0) return;
@@ -275,10 +269,10 @@ int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
             if (rtype != R_AARCH64_JUMP_SLOT && rtype != R_AARCH64_GLOB_DAT) continue;
 #endif
             const char* name = strtab + symtab[sym_idx].st_name;
-            for (auto& t : targets) {
-                if (strcmp(name, t.name) == 0) {
+            for (size_t ti = 0; ti < target_count; ++ti) {
+                if (strcmp(name, targets[ti].name) == 0) {
                     auto** slot = reinterpret_cast<void**>(base + table[i].r_offset);
-                    if (replace_got_slot(slot, t.replacement, t.original_out)) {
+                    if (replace_got_slot(slot, targets[ti].replacement, targets[ti].original_out)) {
                         ++patched;
                     }
                     break;
@@ -289,18 +283,44 @@ int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
 
     scan_table(jmprel, jmprel_sz);
     scan_table(rela, rela_sz);
-    *static_cast<int*>(data) = patched;
-    return 1; // found libfuse_jni.so
+    return patched;
+}
+
+struct FusePatchResult {
+    int libfuse_patched = 0;
+    int libfuse_jni_patched = 0;
+};
+
+int patch_libfuse_callback(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info || !info->dlpi_name) return 0;
+    const bool is_libfuse = strstr(info->dlpi_name, "libfuse.so") != nullptr;
+    const bool is_libfuse_jni = strstr(info->dlpi_name, "libfuse_jni.so") != nullptr;
+    if (!is_libfuse && !is_libfuse_jni) return 0;
+
+    GotTarget targets[] = {
+        {"read", reinterpret_cast<void*>(hooked_read), reinterpret_cast<void**>(&g_orig_read)},
+        {"writev", reinterpret_cast<void*>(hooked_writev), reinterpret_cast<void**>(&g_orig_writev)},
+        {"write", reinterpret_cast<void*>(hooked_write), reinterpret_cast<void**>(&g_orig_write)},
+        {"close", reinterpret_cast<void*>(hooked_close), reinterpret_cast<void**>(&g_orig_close)},
+        {"ioctl", reinterpret_cast<void*>(hooked_ioctl), reinterpret_cast<void**>(&g_orig_ioctl)},
+    };
+    const int n = patch_elf_got(info, targets, sizeof(targets) / sizeof(targets[0]));
+    auto* res = static_cast<FusePatchResult*>(data);
+    if (is_libfuse) res->libfuse_patched += n;
+    if (is_libfuse_jni) res->libfuse_jni_patched += n;
+    // Continue iterating so BOTH libfuse.so and libfuse_jni.so are patched.
+    return 0;
 }
 
 void try_patch_libfuse() noexcept {
-    if (g_fuse_patched.load(std::memory_order_acquire)) return;
-    int patched = 0;
-    dl_iterate_phdr(patch_libfuse_callback, &patched);
-    if (patched > 0) {
+    FusePatchResult res{};
+    dl_iterate_phdr(patch_libfuse_callback, &res);
+    const int total = res.libfuse_patched + res.libfuse_jni_patched;
+    if (total > 0) {
         g_fuse_patched.store(true, std::memory_order_release);
         __android_log_print(ANDROID_LOG_INFO, kTag,
-            "Patched %d PLT/GOT entries in libfuse_jni.so for Android/media hiding", patched);
+            "Patched FUSE GOT/PLT slots: libfuse.so=%d libfuse_jni.so=%d",
+            res.libfuse_patched, res.libfuse_jni_patched);
     }
 }
 
@@ -308,7 +328,7 @@ void* hooked_android_dlopen_ext(const char* filename, int flag, const android_dl
     void* handle = g_orig_android_dlopen_ext
         ? g_orig_android_dlopen_ext(filename, flag, extinfo)
         : nullptr;
-    if (handle && filename && strstr(filename, "libfuse_jni.so")) {
+    if (handle && filename && strstr(filename, "libfuse")) {
         try_patch_libfuse();
     }
     return handle;
@@ -316,25 +336,41 @@ void* hooked_android_dlopen_ext(const char* filename, int flag, const android_dl
 
 void* hooked_dlopen(const char* filename, int flag) {
     void* handle = g_orig_dlopen ? g_orig_dlopen(filename, flag) : nullptr;
-    if (handle && filename && strstr(filename, "libfuse_jni.so")) {
+    if (handle && filename && strstr(filename, "libfuse")) {
         try_patch_libfuse();
     }
     return handle;
 }
 
-struct FindLibCtx {
-    const char* needle;
-    struct stat st{};
+bool find_lib_in_maps(const char* needle, dev_t& dev_out, ino_t& ino_out) noexcept {
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char line[1024];
     bool found = false;
-};
-
-int find_lib_cb(struct dl_phdr_info* info, size_t, void* data) {
-    auto* ctx = static_cast<FindLibCtx*>(data);
-    if (!info || !info->dlpi_name || !strstr(info->dlpi_name, ctx->needle)) return 0;
-    if (stat(info->dlpi_name, &ctx->st) == 0) {
-        ctx->found = true;
-        return 1;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, needle)) continue;
+        unsigned int maj = 0, min = 0;
+        unsigned long long ino = 0;
+        if (sscanf(line, "%*x-%*x %*4s %*x %x:%x %llu", &maj, &min, &ino) == 3 && ino != 0) {
+            dev_out = makedev(maj, min);
+            ino_out = static_cast<ino_t>(ino);
+            found = true;
+            break;
+        }
     }
+    fclose(f);
+    return found;
+}
+
+int patch_nativeloader_direct_cb(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info || !info->dlpi_name || !strstr(info->dlpi_name, "libnativeloader.so")) return 0;
+    GotTarget targets[] = {
+        {"android_dlopen_ext", reinterpret_cast<void*>(hooked_android_dlopen_ext),
+            reinterpret_cast<void**>(&g_orig_android_dlopen_ext)},
+        {"dlopen", reinterpret_cast<void*>(hooked_dlopen),
+            reinterpret_cast<void**>(&g_orig_dlopen)},
+    };
+    *static_cast<int*>(data) += patch_elf_got(info, targets, sizeof(targets) / sizeof(targets[0]));
     return 0;
 }
 
@@ -348,10 +384,13 @@ bool HmaMediaFuseHook::isMediaProviderPackage(const char* package_name) noexcept
 }
 
 void HmaMediaFuseHook::prepare(zygisk::Api* api, const char* package_name) noexcept {
-    if (!api || !isMediaProviderPackage(package_name)) return;
+    if (active_ || !api || !isMediaProviderPackage(package_name)) return;
     try {
         int sock = api->connectCompanion();
-        if (sock < 0) return;
+        if (sock < 0) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "connectCompanion failed for %s", package_name);
+            return;
+        }
 
         hma_uid::notification::Hello hello{
             hma_uid::notification::kVersionMediaShm,
@@ -365,31 +404,50 @@ void HmaMediaFuseHook::prepare(zygisk::Api* api, const char* package_name) noexc
             memfd = hma_uid::media_shm::recv_shm_fd(sock);
         }
         close(sock);
-        if (memfd < 0) return;
+        if (memfd < 0) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "recv_shm_fd failed for %s", package_name);
+            return;
+        }
 
         void* mapping = mmap(nullptr, hma_uid::media_shm::kShmTotalBytes, PROT_READ, MAP_SHARED, memfd, 0);
         close(memfd);
-        if (mapping == MAP_FAILED) return;
+        if (mapping == MAP_FAILED) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "mmap shm failed errno=%d", errno);
+            return;
+        }
 
         g_shm_reader.attach(mapping);
 
-        // Hook android_dlopen_ext / dlopen in libnativeloader.so so we catch libfuse_jni.so load.
-        FindLibCtx nl{"libnativeloader.so"};
-        dl_iterate_phdr(find_lib_cb, &nl);
-        if (nl.found) {
-            api->pltHookRegister(nl.st.st_dev, nl.st.st_ino, "android_dlopen_ext",
+        // Primary path: hook android_dlopen_ext in libnativeloader.so via Zygisk PLT hook
+        // using exact /proc/self/maps dev/ino (APEX mounts can differ from stat()).
+        dev_t nl_dev = 0;
+        ino_t nl_ino = 0;
+        if (find_lib_in_maps("/libnativeloader.so", nl_dev, nl_ino)) {
+            api->pltHookRegister(nl_dev, nl_ino, "android_dlopen_ext",
                 reinterpret_cast<void*>(hooked_android_dlopen_ext),
                 reinterpret_cast<void**>(&g_orig_android_dlopen_ext));
-            api->pltHookRegister(nl.st.st_dev, nl.st.st_ino, "dlopen",
-                reinterpret_cast<void*>(hooked_dlopen),
-                reinterpret_cast<void**>(&g_orig_dlopen));
-            if (api->pltHookCommit() && (g_orig_android_dlopen_ext || g_orig_dlopen)) {
+            const bool committed = api->pltHookCommit();
+            if (committed && g_orig_android_dlopen_ext) {
                 active_ = true;
                 __android_log_print(ANDROID_LOG_INFO, kTag,
-                    "Armed libnativeloader hook for %s (shared memfd mapped)", package_name);
+                    "Armed Zygisk PLT hook on libnativeloader.so for %s", package_name);
             }
         }
+
+        // Fallback path: direct ELF64 GOT/PLT patch on libnativeloader.so if Zygisk PLT hook skipped APEX.
         if (!active_) {
+            int direct_patched = 0;
+            dl_iterate_phdr(patch_nativeloader_direct_cb, &direct_patched);
+            if (direct_patched > 0 && (g_orig_android_dlopen_ext || g_orig_dlopen)) {
+                active_ = true;
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                    "Armed direct GOT/PLT hook (%d) on libnativeloader.so for %s", direct_patched, package_name);
+            }
+        }
+
+        if (!active_) {
+            __android_log_print(ANDROID_LOG_WARN, kTag,
+                "Failed to arm libnativeloader hook for %s; releasing shm", package_name);
             munmap(mapping, hma_uid::media_shm::kShmTotalBytes);
             g_shm_reader.attach(nullptr);
         }

@@ -55,7 +55,9 @@ void ZygoteLoaderModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         uidFilter.prepare(api, args->uid, process_name);
     }
 
+    bool tried_media = false;
     if (process_name && HmaMediaFuseHook::isMediaProviderPackage(process_name)) {
+        tried_media = true;
         mediaFuseHook.prepare(api, process_name);
     }
 
@@ -69,7 +71,7 @@ void ZygoteLoaderModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         return;
     }
 
-    if (!mediaFuseHook.isActive() && HmaMediaFuseHook::isMediaProviderPackage(package_name)) {
+    if (!tried_media && HmaMediaFuseHook::isMediaProviderPackage(package_name)) {
         mediaFuseHook.prepare(api, package_name);
     }
 
