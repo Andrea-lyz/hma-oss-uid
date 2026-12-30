@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.IPackageManager
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.FileObserver
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.SystemProperties
 import android.provider.Settings
 import icu.nullptr.hidemyapplist.common.AppPresets
 import icu.nullptr.hidemyapplist.common.Constants
@@ -78,6 +80,11 @@ import java.io.IOException
 import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.Path
 import kotlin.random.Random
@@ -112,6 +119,13 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
     private var writtenByManager = false
 
     private val uidPublisher by lazy { UidPolicyPublisher(this, File(dataDir, "uid_scope")) }
+    private val backgroundExecutor: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { job ->
+            Thread(job, "HMA-Background").apply { isDaemon = true }
+        }
+    private val filterCountDirty = AtomicBoolean(false)
+    private val filterCountFlushScheduled = AtomicBoolean(false)
+    private val fastUidRebuildVersion = AtomicLong(0L)
 
     private val presetCacheLock = Any()
     private val configLock = Any()
@@ -177,7 +191,10 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
             appUid = findAndVerifyAppSignature(pms)
         }
-        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) uidPublisher.schedule()
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) {
+            uidPublisher.schedule()
+            scheduleFastUidIndexRebuild(invalidateFirst = false)
+        }
     }
 
     private fun searchDataDir() = try {
@@ -281,7 +298,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
             logE(TAG, it) { "Failed to parse filter count" }
             return
         }
-        dataHolder.filterHolder = loading
+        dataHolder.loadFilterHolder(loading)
         logI(TAG) { "Filter counts loaded" }
     }
 
@@ -664,9 +681,11 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
             // clear uid cache
             dataHolder.clearUidCache()
+            dataHolder.invalidateFastUidIndex()
 
             config.set(newConfig)
             if (!newConfig.uidFilterEnabled || newConfig.uidFilterRevision != 3) uidPublisher.disableImmediately()
+            scheduleFastUidIndexRebuild(invalidateFirst = false)
 
             // remove filter counts for apps if they are not in config
             dataHolder.removeFilterCountsNotIn(newConfig.scope.keys)
@@ -677,21 +696,118 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
     }
 
+    private fun markFilterCountDirty() {
+        filterCountDirty.set(true)
+        if (filterCountFlushScheduled.compareAndSet(false, true)) {
+            runCatching {
+                backgroundExecutor.schedule({
+                    filterCountFlushScheduled.set(false)
+                    if (filterCountDirty.getAndSet(false)) {
+                        writeFilterCountNow()
+                    }
+                }, 5000L, TimeUnit.MILLISECONDS)
+            }.onFailure {
+                filterCountFlushScheduled.set(false)
+            }
+        }
+    }
+
     private fun writeFilterCount(force: Boolean = false) {
         if (!ensureManagerWorkModeOK()) return
 
-        if (!force && dataHolder.totalFilterCount % 100 != 0) {
+        if (!force) {
+            markFilterCountDirty()
             return
         }
+
+        filterCountDirty.set(false)
+        writeFilterCountNow()
+    }
+
+    private fun writeFilterCountNow() {
+        if (!ensureManagerWorkModeOK()) return
 
         synchronized(configLock) {
             try {
                 ensureFileIsRW(filterCountFile, true)
-                filterCountFile.writeText(detailedFilterStats)
+                val tmp = File("${filterCountFile.path}.tmp")
+                tmp.writeText(detailedFilterStats)
+                if (!tmp.renameTo(filterCountFile)) {
+                    filterCountFile.writeText(detailedFilterStats)
+                    tmp.delete()
+                }
                 logD(TAG) { "Filter count synced" }
             } catch (cause: Throwable) {
                 logE(TAG, cause) { "An error occurred while writing filter count" }
             }
+        }
+    }
+
+    private fun scheduleFastUidIndexRebuild(
+        invalidateFirst: Boolean = true,
+        delayMs: Long = 0L,
+    ) {
+        if (invalidateFirst) {
+            dataHolder.invalidateFastUidIndex()
+        }
+        val version = fastUidRebuildVersion.incrementAndGet()
+        runCatching {
+            backgroundExecutor.schedule(
+                { rebuildFastUidIndex(version) },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }.onFailure {
+            logW(TAG, it) { "Failed to schedule fast UID index rebuild" }
+        }
+    }
+
+    private fun rebuildFastUidIndex(version: Long) {
+        if (version != fastUidRebuildVersion.get()) return
+        if (managerWorkMode != Constants.MANAGER_WORK_MODE_OK) return
+        if (!SystemProperties.getBoolean("sys.boot_completed", false)) {
+            scheduleFastUidIndexRebuild(invalidateFirst = false, delayMs = 1000L)
+            return
+        }
+
+        val startedAt = System.nanoTime()
+        try {
+            val cfg = getConfig()
+            if (cfg.scope.isEmpty()) {
+                if (version == fastUidRebuildVersion.get()) {
+                    dataHolder.fastUidIndex = FastUidHideIndex.EMPTY
+                }
+                return
+            }
+
+            val apps = ArrayList<FastUidHideIndex.AppRecord>()
+            binderLocalScope {
+                for (user in UserManagerUtils.userIds) {
+                    val list = pms.getInstalledApplicationsCompat(
+                        PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong(),
+                        user,
+                    )
+                    for (app in list) {
+                        apps.add(FastUidHideIndex.AppRecord(app.uid, app.packageName))
+                    }
+                }
+            }
+
+            val built = FastUidHideIndex.build(
+                apps = apps,
+                scopedPackages = cfg.scope.keys,
+                shouldHide = ::shouldHide,
+                pmCounterFor = dataHolder::getOrCreatePmCounter,
+                totalCounter = dataHolder.totalFilterCountAtomic,
+                onDirty = ::markFilterCountDirty,
+            )
+            if (version == fastUidRebuildVersion.get()) {
+                dataHolder.fastUidIndex = built
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                logI(TAG) { "Fast UID index built: ${built.callerCount} caller UIDs in ${elapsedMs}ms" }
+            }
+        } catch (cause: Throwable) {
+            logW(TAG, cause) { "Failed to rebuild fast UID index, falling back to AppsFilter hook" }
         }
     }
 
@@ -789,6 +905,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
         // Installed packages changed; UID rules must be recomputed even if config is identical.
         uidPublisher.schedule(force = true)
+        scheduleFastUidIndexRebuild(invalidateFirst = true)
     }
 
     override fun getPackagesForPreset(presetName: String) =
@@ -857,6 +974,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
 
         writePresetCache()
+        scheduleFastUidIndexRebuild(invalidateFirst = true)
     }
 
     fun writePresetCache() = synchronized(presetCacheLock) {
@@ -993,7 +1111,10 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
 
         logI(TAG) { "Config loaded" }
-        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) uidPublisher.schedule()
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) {
+            uidPublisher.schedule()
+            scheduleFastUidIndexRebuild(invalidateFirst = true)
+        }
     }
 
     override fun getUserProfiles() = binderLocalScope { UserManagerUtils.userIds }
