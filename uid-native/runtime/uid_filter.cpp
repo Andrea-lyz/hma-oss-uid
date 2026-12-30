@@ -177,16 +177,17 @@ bool read_rules(int uid, const char* nice_name, std::vector<uint32_t>& result,
 } // namespace
 
 bool HmaUidFilter::isTosyaLoaded() noexcept {
-    const auto direct = hma_uid::probe_tosya_netlink();
-    if (direct == hma_uid::TosyaProbe::present) return true;
-    if (direct == hma_uid::TosyaProbe::absent) return false;
-    // SELinux denied direct AF_NETLINK in zygote; ask the root companion.
-    if (!api_) return false;
-    int sock = api_->connectCompanion();
-    if (sock < 0) return false;
-    const bool present = hma_uid::notification::query_tosya_via_companion(sock);
-    close(sock);
-    return present;
+    // Prefer the cached root companion probe in zygote to avoid triggering
+    // SELinux avc: denied { create } netlink_generic_socket audit logs.
+    if (api_) {
+        int sock = api_->connectCompanion();
+        if (sock >= 0) {
+            const bool present = hma_uid::notification::query_tosya_via_companion(sock);
+            close(sock);
+            return present;
+        }
+    }
+    return hma_uid::probe_tosya_netlink() == hma_uid::TosyaProbe::present;
 }
 
 bool HmaUidFilter::prepareCompanion() noexcept {

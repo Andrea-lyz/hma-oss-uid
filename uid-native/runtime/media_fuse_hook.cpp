@@ -386,9 +386,31 @@ bool HmaMediaFuseHook::isMediaProviderPackage(const char* package_name) noexcept
 void HmaMediaFuseHook::prepare(zygisk::Api* api, const char* package_name) noexcept {
     if (active_ || !api || !isMediaProviderPackage(package_name)) return;
     try {
+        // Create the memfd inside zygote (zygote_tmpfs label) and send it to the
+        // root companion — the reverse direction is rejected by SELinux on KernelSU
+        // because zygote cannot receive an O_RDWR fd labeled u:r:ksu:s0.
+        int memfd = static_cast<int>(syscall(__NR_memfd_create, "hma_media", MFD_CLOEXEC));
+        if (memfd < 0) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "memfd_create failed errno=%d", errno);
+            return;
+        }
+        if (ftruncate(memfd, static_cast<off_t>(hma_uid::media_shm::kShmTotalBytes)) != 0) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "ftruncate memfd failed errno=%d", errno);
+            close(memfd);
+            return;
+        }
+        void* mapping = mmap(nullptr, hma_uid::media_shm::kShmTotalBytes, PROT_READ, MAP_SHARED, memfd, 0);
+        if (mapping == MAP_FAILED) {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "mmap shm failed errno=%d", errno);
+            close(memfd);
+            return;
+        }
+
         int sock = api->connectCompanion();
         if (sock < 0) {
             __android_log_print(ANDROID_LOG_WARN, kTag, "connectCompanion failed for %s", package_name);
+            close(memfd);
+            munmap(mapping, hma_uid::media_shm::kShmTotalBytes);
             return;
         }
 
@@ -399,20 +421,18 @@ void HmaMediaFuseHook::prepare(zygisk::Api* api, const char* package_name) noexc
             0u,
             0u,
         };
-        int memfd = -1;
-        if (hma_uid::notification::transfer(sock, &hello, sizeof(hello), true)) {
-            memfd = hma_uid::media_shm::recv_shm_fd(sock);
-        }
-        close(sock);
-        if (memfd < 0) {
-            __android_log_print(ANDROID_LOG_WARN, kTag, "recv_shm_fd failed for %s", package_name);
-            return;
-        }
+        const bool sent_hello = hma_uid::notification::transfer(sock, &hello, sizeof(hello), true);
+        const bool sent_fd = sent_hello && hma_uid::media_shm::send_shm_fd(sock, memfd);
+        close(memfd); // Zero open shm FD left before postAppSpecialize.
 
-        void* mapping = mmap(nullptr, hma_uid::media_shm::kShmTotalBytes, PROT_READ, MAP_SHARED, memfd, 0);
-        close(memfd);
-        if (mapping == MAP_FAILED) {
-            __android_log_print(ANDROID_LOG_WARN, kTag, "mmap shm failed errno=%d", errno);
+        char ready = 0;
+        const bool companion_ready = sent_fd && hma_uid::media_shm::recv_one_byte(sock, ready) && ready == 'R';
+        if (!companion_ready) {
+            __android_log_print(ANDROID_LOG_WARN, kTag,
+                "companion handshake failed for %s (hello=%d fd=%d ready=%d)",
+                package_name, int(sent_hello), int(sent_fd), int(ready));
+            close(sock);
+            munmap(mapping, hma_uid::media_shm::kShmTotalBytes);
             return;
         }
 
@@ -444,6 +464,9 @@ void HmaMediaFuseHook::prepare(zygisk::Api* api, const char* package_name) noexc
                     "Armed direct GOT/PLT hook (%d) on libnativeloader.so for %s", direct_patched, package_name);
             }
         }
+
+        hma_uid::media_shm::send_one_byte(sock, active_ ? 'A' : 'X');
+        close(sock);
 
         if (!active_) {
             __android_log_print(ANDROID_LOG_WARN, kTag,

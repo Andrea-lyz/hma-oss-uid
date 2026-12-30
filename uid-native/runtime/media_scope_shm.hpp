@@ -361,15 +361,51 @@ inline int recv_shm_fd(int client_sock) noexcept {
     return fd;
 }
 
-// Root companion handler for MediaProvider: hands over a MAP_SHARED memfd and
-// hot-refreshes its seqlock buffer until MediaProvider exits.
+inline bool send_one_byte(int sock, char b) noexcept {
+    pollfd pfd{sock, POLLOUT, 0};
+    int ready;
+    do { ready = poll(&pfd, 1, 3000); } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) return false;
+    ssize_t n;
+    do { n = send(sock, &b, 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == 1;
+}
+
+inline bool recv_one_byte(int sock, char& out) noexcept {
+    pollfd pfd{sock, POLLIN, 0};
+    int ready;
+    do { ready = poll(&pfd, 1, 3000); } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) return false;
+    ssize_t n;
+    do { n = recv(sock, &out, 1, 0); } while (n < 0 && errno == EINTR);
+    return n == 1;
+}
+
+inline void write_companion_status(const std::string& scope_dir, uint32_t media_pid,
+                                   bool armed, size_t caller_count) noexcept {
+    if (scope_dir.empty()) return;
+    std::string path = scope_dir + "/companion_status";
+    FILE* f = fopen(path.c_str(), "we");
+    if (!f) return;
+    fprintf(f, "pid=%u armed=%d callers=%zu\n", media_pid, armed ? 1 : 0, caller_count);
+    fclose(f);
+    chmod(path.c_str(), 0644);
+}
+
+// Root companion handler for MediaProvider: receives the zygote-owned memfd
+// (zygote -> root avoids SELinux denying zygote receiving a ksu-labeled fd),
+// populates the seqlock buffer, acknowledges readiness, and hot-reloads until
+// MediaProvider exits.
 inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
-    int memfd = static_cast<int>(syscall(__NR_memfd_create, "hma_media", MFD_CLOEXEC));
+    int memfd = recv_shm_fd(client);
     if (memfd < 0) return;
-    if (ftruncate(memfd, static_cast<off_t>(kShmTotalBytes)) != 0) {
+
+    struct stat st{};
+    if (fstat(memfd, &st) != 0 || static_cast<size_t>(st.st_size) < kShmTotalBytes) {
         close(memfd);
         return;
     }
+
     void* base = mmap(nullptr, kShmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
     if (base == MAP_FAILED) {
         close(memfd);
@@ -382,10 +418,18 @@ inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
     load_media_scope_from_disk(rules, active_key, scope_dir);
     write_rules_to_shm(base, rules);
 
-    const bool sent = send_shm_fd(client, memfd);
-    // Close client socket promptly so preAppSpecialize does not wait on us.
+    if (!send_one_byte(client, 'R')) {
+        munmap(base, kShmTotalBytes);
+        close(memfd);
+        return;
+    }
+
+    char ack = 'X';
+    const bool got_ack = recv_one_byte(client, ack);
+    const bool armed = got_ack && ack == 'A';
+    write_companion_status(scope_dir, media_pid, armed, rules.size());
     shutdown(client, SHUT_RDWR);
-    if (!sent) {
+    if (!armed) {
         munmap(base, kShmTotalBytes);
         close(memfd);
         return;
@@ -422,6 +466,7 @@ inline void serve_media_companion(int client, uint32_t media_pid) noexcept {
         std::string prev_dir = scope_dir;
         if (load_media_scope_from_disk(rules, active_key, scope_dir)) {
             write_rules_to_shm(base, rules);
+            write_companion_status(scope_dir, media_pid, true, rules.size());
         }
         if (ifd >= 0 && !scope_dir.empty() && (wd_scope < 0 || scope_dir != prev_dir)) {
             if (wd_scope >= 0) inotify_rm_watch(ifd, wd_scope);
