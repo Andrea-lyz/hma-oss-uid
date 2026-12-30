@@ -11,19 +11,21 @@ int main(){
         auto rule=hma_uid::notification::rule(hidden);
         // This is a virtual AArch64 differential test on an x86_64 host.
         rule[1].k=AUDIT_ARCH_AARCH64;rule[4].k=220;rule[5].k=435;rule[6].k=277;rule[7].k=167;
-        rule[13].k=29;rule[22].k=141;
+        rule[12].k=29;rule[20].k=141;rule[21].k=140;rule[22].k=30;
         std::vector<sock_filter> merged;
         const bool ok=uid_filter::detail::merge_with_budget(p,rule,merged);
         printf("NOTIFY_POLICY hidden=%d merge=%s\n",count,ok?"yes":"skip");
         if(!ok)continue;++supported;
         require(merged.size()==original.size()&&uid_filter::detail::converted_size(merged)==uid_filter::detail::converted_size(original),"both budgets retained");
         for(uint32_t arch:std::initializer_list<uint32_t>{AUDIT_ARCH_AARCH64,AUDIT_ARCH_ARM,AUDIT_ARCH_X86_64})
-        for(int which:std::initializer_list<int>{PRIO_PROCESS,PRIO_USER,PR_SET_SECCOMP})
+        for(int which:std::initializer_list<int>{PRIO_PROCESS,PRIO_USER,int(hma_uid::kIoprioWhoUser),PR_SET_SECCOMP})
         for(uint32_t nr=0;nr<8192;++nr){
             seccomp_data d{};d.arch=arch;d.nr=nr;d.args[0]=which;d.args[1]=hidden[0];
             auto before=evaluate(original,d),expected=before;
             if(before==SECCOMP_RET_ALLOW&&arch==AUDIT_ARCH_AARCH64 &&
-                (nr==220||nr==435||nr==277||(nr==167&&which==PR_SET_SECCOMP)||(nr==141&&which==PRIO_USER)))expected=SECCOMP_RET_USER_NOTIF;
+                (nr==220||nr==435||nr==277||(nr==167&&which==PR_SET_SECCOMP)
+                 ||((nr==141||nr==140)&&which==PRIO_USER)
+                 ||(nr==30&&which==int(hma_uid::kIoprioWhoUser))))expected=SECCOMP_RET_USER_NOTIF;
             require(evaluate(merged,d)==expected,"notification scope across architecture/syscall");++cases;
         }
         for(uint32_t uid=0;uid<130000;++uid){

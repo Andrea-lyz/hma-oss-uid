@@ -79,7 +79,8 @@ static void client(int channel,int test){
         int status=0;check(waitpid(child,&status,0)==child&&status==0,"child TRACE return retained");
     } else if(test==6){
         check(install_action(SECCOMP_RET_ALLOW,true),"TSYNC allowed to reach kernel");
-        check(query(PRIO_USER,10011)>=0,"unsupported TSYNC degrades to kernel behavior");
+        check(query(PRIO_USER,10011)==-ESRCH,"TSYNC ALLOW filter keeps UID hiding active");
+        check(query(PRIO_USER,0)>=0,"TSYNC ALLOW filter keeps visible UID working");
     } else if(test==7){
         sock_filter allow=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);sock_fprog p{1,&allow};
         errno=0;int fd=syscall(__NR_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&p);
