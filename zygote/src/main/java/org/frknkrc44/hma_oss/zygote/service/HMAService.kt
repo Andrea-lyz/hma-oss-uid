@@ -46,6 +46,8 @@ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget29
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget30
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget33
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget34
+import org.frknkrc44.hma_oss.zygote.hook.LauncherAppsHook
+import org.frknkrc44.hma_oss.zygote.hook.OplusHook
 import org.frknkrc44.hma_oss.zygote.hook.PermissionManagerHook
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookPMN
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget29
@@ -349,6 +351,8 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         frameworkHooks.add(ZygoteHook())
         frameworkHooks.add(UsageStatsHook())
         frameworkHooks.add(DpmHook())
+        frameworkHooks.add(LauncherAppsHook())
+        frameworkHooks.add(OplusHook())
         frameworkHooks.add(PmsHookPMN())
         frameworkHooks.add(AccountManagerHook())
 

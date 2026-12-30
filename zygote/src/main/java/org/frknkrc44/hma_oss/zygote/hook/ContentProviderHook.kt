@@ -40,6 +40,7 @@ class ContentProviderHook : IFrameworkHook {
         val defaultSanitizedSecureKeys = setOf(
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
             Settings.Secure.ACCESSIBILITY_ENABLED,
+            Settings.Secure.TOUCH_EXPLORATION_ENABLED,
             Constants.ENABLED_NOTIFICATION_LISTENERS,
             Constants.ENABLED_NOTIFICATION_ASSISTANT,
             Settings.Secure.ENABLED_INPUT_METHODS,
@@ -300,7 +301,8 @@ class ContentProviderHook : IFrameworkHook {
                 }
                 if (res.changed) true to res.value else false to null
             }
-            Settings.Secure.ACCESSIBILITY_ENABLED -> {
+            Settings.Secure.ACCESSIBILITY_ENABLED,
+            Settings.Secure.TOUCH_EXPLORATION_ENABLED -> {
                 if (realValue == "1") {
                     val rawServices = binderLocalScope {
                         runCatching {

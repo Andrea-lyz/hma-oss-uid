@@ -124,6 +124,70 @@ class DpmHook : IFrameworkHook {
                 "getProfileOwnerPackage",
                 hook = ::applyOwnerPackageHiding,
             )
+
+            // Must intercept before original: AOSP throws SecurityException on hidden installed packages.
+            hookBefore(
+                arrayOf(DEVICE_POLICY_MANAGER_CLASS),
+                arrayOf("isPackageAllowedToAccessCalendarForUser"),
+                2,
+            ) { methodName, frame, hookData ->
+                applyDPMPackageHiding(
+                    methodName,
+                    hookData,
+                    false,
+                ) { frame.getArgument(1) as? String }
+            }
+
+            hookBefore(
+                arrayOf(DEVICE_POLICY_MANAGER_CLASS),
+                arrayOf("packageHasActiveAdmins"),
+                2,
+            ) { methodName, frame, hookData ->
+                applyDPMPackageHiding(
+                    methodName,
+                    hookData,
+                    false,
+                ) { frame.getArgument(1) as? String }
+            }
+
+            hookAfter(
+                arrayOf(DEVICE_POLICY_MANAGER_CLASS),
+                arrayOf("getCrossProfileCalendarPackagesForUser"),
+                1,
+            ) { methodName, _, hookData ->
+                val callingUid = Binder.getCallingUid()
+                if (callingUid == Constants.UID_SYSTEM) return@hookAfter
+
+                val result = hookData.result as? List<*> ?: return@hookAfter
+                if (result.isEmpty()) return@hookAfter
+
+                val caller = dataHolder.findCallerByUid(callingUid)
+                    ?: getPackagesForUidLocal(callingUid).firstOrNull {
+                        service.isHookEnabled(it)
+                    } ?: return@hookAfter
+
+                val hidden = HashSet<String>()
+                val filtered = result.filterNot { entry ->
+                    if (entry is String && service.shouldHide(caller, entry)) {
+                        hidden.add(entry)
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                if (filtered.size != result.size) {
+                    val amount = result.size - filtered.size
+                    logD(TAG) { "@$methodName: $amount entries filtered for $callingUid ($caller)" }
+                    val last = lastDPMApp.getAndSet(caller)
+                    if (last != caller) logI(TAG) { "@$methodName: query from $caller" }
+                    hookData.result = filtered
+                    hidden.forEach {
+                        dataHolder.putShouldHideUidCache(callingUid, caller, it)
+                    }
+                    service.increasePMFilterCount(caller, amount)
+                }
+            }
         }
     }
 

@@ -6,10 +6,14 @@ import android.content.pm.ParceledListSlice
 import android.os.Build
 import android.os.IBinder
 import android.os.IInterface
+import android.provider.Settings
 import icu.nullptr.hidemyapplist.common.Utils.getCallingUser
 import icu.nullptr.hidemyapplist.common.Utils.getPackageName
 import icu.nullptr.hidemyapplist.common.settings_presets.AccessibilityPreset
+import org.frknkrc44.hma_oss.zygote.util.ContextUtils.application
 import org.frknkrc44.hma_oss.zygote.util.Logcat.logD
+import org.frknkrc44.hma_oss.zygote.util.ServiceUtils.binderLocalScope
+import org.frknkrc44.hma_oss.zygote.util.SettingsFilterUtils
 import org.frknkrc44.hma_oss.zygote.util.ZLUtils.dumpArgs
 import org.frknkrc44.hma_oss.zygote.util.ZLUtils.returnType
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.ACCESSIBILITY_SERVICE_CLASS
@@ -98,7 +102,7 @@ class AccessibilityHook : IFrameworkHook {
                 val userId = args[2] as Int
                 if (userId !in allowedUserIds) return@hookBefore
 
-                val caller = getPackagesForUidLocal().firstOrNull { callerIsSpoofed(it) }
+                val caller = getPackagesForUidLocal().firstOrNull { shouldSuppressClientState(it) }
                 if (caller != null) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         (callback as? IInterface)?.asBinder()?.let {
@@ -127,12 +131,8 @@ class AccessibilityHook : IFrameworkHook {
                     val userId = args[2] as Int
                     if (userId !in allowedUserIds) return@hookAfter
 
-                    val caller = getPackagesForUidLocal().firstOrNull { caller ->
-                        callerIsSpoofed(caller) && (callback as? IInterface)?.asBinder()?.let {
-                            getClients(userId).remove(it)
-                        } ?: false
-                    }
-                    if (caller != null) {
+                    val binder = (callback as? IInterface)?.asBinder() ?: return@hookAfter
+                    if (getClients(userId).remove(binder)) {
                         hookData.throwable = null
                         hookData.result = true
                     }
@@ -168,4 +168,22 @@ class AccessibilityHook : IFrameworkHook {
 
     private fun callerIsSpoofed(caller: String) =
         getEnabledSettingsPresets(caller).contains(AccessibilityPreset.NAME)
+
+    private fun shouldSuppressClientState(caller: String) =
+        callerIsSpoofed(caller) || (service.isHookEnabled(caller) && allEnabledAccessibilityServicesHidden(caller))
+
+    private fun allEnabledAccessibilityServicesHidden(caller: String): Boolean {
+        val rawServices = binderLocalScope {
+            runCatching {
+                Settings.Secure.getString(
+                    application.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                )
+            }.getOrNull()
+        }
+        val res = SettingsFilterUtils.filterColonSeparatedComponents(rawServices) { pkg ->
+            service.shouldHide(caller, pkg)
+        }
+        return res.changed && res.value.isEmpty()
+    }
 }

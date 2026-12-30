@@ -45,6 +45,10 @@ object ZygoteConstants {
     const val APP_WIDGET_SERVICE_IMPL_CLASS = "com.android.server.appwidget.AppWidgetServiceImpl"
     const val PACKAGE_INSTALLER_SESSION_CLASS = "com.android.server.pm.PackageInstallerSession"
     const val PACKAGE_MANAGER_EXCEPTION_CLASS = "com.android.server.pm.PackageManagerException"
+    const val LAUNCHER_APPS_IMPL_CLASS = $$"com.android.server.pm.LauncherAppsService$LauncherAppsImpl"
+    const val OPLUS_ACTIVITY_MANAGER_ENHANCE_CLASS = "com.android.server.am.OplusActivityManagerServiceEnhance"
+    const val OPLUS_PACKAGE_MANAGER_ENHANCE_CLASS = "com.android.server.pm.OplusPackageManagerServiceEnhance"
+    const val OPLUS_ACCESS_CONTROL_SERVICE_CLASS = "com.android.server.wm.OplusAccessControlManagerService"
 
     const val CONSTRUCTOR_METHOD_NAME = "<init>"
 
