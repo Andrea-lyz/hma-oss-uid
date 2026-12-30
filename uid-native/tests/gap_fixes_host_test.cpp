@@ -385,7 +385,333 @@ static void test_media_fuse_protocol() {
         check(!filter.on_request(&ga, sizeof(ga)).synth_error, "forgotten nodeid cleanly evicted");
     }
 
-    // 8) Hot-reload shared memory removing com.hidden.app -> 10050 immediately allowed!
+    // 8) Android/data (310) and Android/obb (320) buckets via lookup + structural READDIRPLUS
+    {
+        auto req_d = make_lookup_req(100, 200, 10060, "data");
+        check(!filter.on_request(req_d.data(), req_d.size()).synth_error, "lookup Android/data");
+        auto rep_d = make_lookup_reply(100, 310);
+        check(!filter.on_reply(rep_d.data(), rep_d.size(), rewritten), "reply Android/data untouched");
+
+        auto req_o = make_lookup_req(101, 200, 10060, "obb");
+        check(!filter.on_request(req_o.data(), req_o.size()).synth_error, "lookup Android/obb");
+        auto rep_o = make_lookup_reply(101, 320);
+        check(!filter.on_reply(rep_o.data(), rep_o.size(), rewritten), "reply Android/obb untouched");
+
+        // Also verify structural learning of "data" (330) and "obb" (340) via READDIRPLUS on "Android" (200)
+        fuse_in_header arp{};
+        arp.len = sizeof(arp); arp.opcode = FUSE_READDIRPLUS; arp.unique = 102; arp.nodeid = 200; arp.uid = 10060;
+        check(!filter.on_request(&arp, sizeof(arp)).synth_error, "android readdirplus tracked");
+        std::vector<uint8_t> arep(sizeof(fuse_out_header), 0);
+        append_direntplus(arep, 200, ".");
+        append_direntplus(arep, 100, "..");
+        append_direntplus(arep, 330, "Data");
+        append_direntplus(arep, 340, "OBB");
+        auto* aoh = reinterpret_cast<fuse_out_header*>(arep.data());
+        aoh->len = static_cast<uint32_t>(arep.size()); aoh->error = 0; aoh->unique = 102;
+        check(!filter.on_reply(arep.data(), arep.size(), rewritten), "android readdirplus reply untouched");
+
+        uint64_t next_unique = 110;
+        for (uint64_t bucket_nid : {uint64_t(310), uint64_t(320), uint64_t(330), uint64_t(340)}) {
+            // Unscoped caller lookup succeeds but disables kernel dcache.
+            auto u_req = make_lookup_req(next_unique, bucket_nid, 10060, "com.hidden.app");
+            check(!filter.on_request(u_req.data(), u_req.size()).synth_error, "unscoped bucket lookup allowed");
+            auto u_rep = make_lookup_reply(next_unique, 600 + bucket_nid);
+            check(filter.on_reply(u_rep.data(), u_rep.size(), rewritten), "bucket pkg_dir disables dcache");
+            const auto* ue = reinterpret_cast<const fuse_entry_out*>(rewritten.data() + sizeof(fuse_out_header));
+            check(ue->entry_valid == 0 && ue->entry_valid_nsec == 0 && ue->attr_valid == 0 && ue->attr_valid_nsec == 0,
+                  "bucket pkg_dir zeroed timeouts");
+            ++next_unique;
+
+            // Scoped caller case-insensitive lookup -> ENOENT.
+            auto s_req = make_lookup_req(next_unique++, bucket_nid, 10050, "COM.HIDDEN.APP");
+            auto s_dec = filter.on_request(s_req.data(), s_req.size());
+            check(s_dec.synth_error && s_dec.error_code == ENOENT, "scoped bucket lookup -> ENOENT");
+
+            // FUSE_MKDIR hidden -> ENOENT (matches plain-FUSE Android/data & Android/obb absent baseline); non-hidden -> passthrough.
+            const char* hname = "com.hidden.app";
+            std::vector<uint8_t> mk_h(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(hname) + 1, 0);
+            auto* mkh = reinterpret_cast<fuse_in_header*>(mk_h.data());
+            mkh->len = static_cast<uint32_t>(mk_h.size()); mkh->opcode = FUSE_MKDIR; mkh->unique = next_unique++; mkh->nodeid = bucket_nid; mkh->uid = 10050;
+            memcpy(mk_h.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), hname, strlen(hname) + 1);
+            auto mk_h_dec = filter.on_request(mk_h.data(), mk_h.size());
+            check(mk_h_dec.synth_error && mk_h_dec.error_code == ENOENT, "bucket mkdir hidden -> ENOENT");
+
+            const char* vname = "com.visible.app";
+            std::vector<uint8_t> mk_v(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(vname) + 1, 0);
+            auto* mkv = reinterpret_cast<fuse_in_header*>(mk_v.data());
+            mkv->len = static_cast<uint32_t>(mk_v.size()); mkv->opcode = FUSE_MKDIR; mkv->unique = next_unique++; mkv->nodeid = bucket_nid; mkv->uid = 10050;
+            memcpy(mk_v.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), vname, strlen(vname) + 1);
+            check(!filter.on_request(mk_v.data(), mk_v.size()).synth_error, "bucket mkdir visible passes through");
+
+            if (bucket_nid == 310 || bucket_nid == 320) {
+                // FUSE_CREATE -> ENOENT
+                std::vector<uint8_t> cr(sizeof(fuse_in_header) + sizeof(fuse_create_in) + strlen(hname) + 1, 0);
+                auto* crh = reinterpret_cast<fuse_in_header*>(cr.data());
+                crh->len = static_cast<uint32_t>(cr.size()); crh->opcode = FUSE_CREATE; crh->unique = next_unique++; crh->nodeid = bucket_nid; crh->uid = 10050;
+                memcpy(cr.data() + sizeof(fuse_in_header) + sizeof(fuse_create_in), hname, strlen(hname) + 1);
+                auto cr_dec = filter.on_request(cr.data(), cr.size());
+                check(cr_dec.synth_error && cr_dec.error_code == ENOENT, "bucket create hidden -> ENOENT");
+
+                // FUSE_SYMLINK -> ENOENT (<name>\0<target>\0)
+                const char* target = "/tmp/x";
+                std::vector<uint8_t> sy(sizeof(fuse_in_header) + strlen(hname) + 1 + strlen(target) + 1, 0);
+                auto* syh = reinterpret_cast<fuse_in_header*>(sy.data());
+                syh->len = static_cast<uint32_t>(sy.size()); syh->opcode = FUSE_SYMLINK; syh->unique = next_unique++; syh->nodeid = bucket_nid; syh->uid = 10050;
+                memcpy(sy.data() + sizeof(fuse_in_header), hname, strlen(hname) + 1);
+                memcpy(sy.data() + sizeof(fuse_in_header) + strlen(hname) + 1, target, strlen(target) + 1);
+                auto sy_dec = filter.on_request(sy.data(), sy.size());
+                check(sy_dec.synth_error && sy_dec.error_code == ENOENT, "bucket symlink hidden -> ENOENT");
+
+                // FUSE_LINK -> ENOENT (fuse_link_in + <newname>\0)
+                std::vector<uint8_t> lk(sizeof(fuse_in_header) + sizeof(fuse_link_in) + strlen(hname) + 1, 0);
+                auto* lkh = reinterpret_cast<fuse_in_header*>(lk.data());
+                lkh->len = static_cast<uint32_t>(lk.size()); lkh->opcode = FUSE_LINK; lkh->unique = next_unique++; lkh->nodeid = bucket_nid; lkh->uid = 10050;
+                memcpy(lk.data() + sizeof(fuse_in_header) + sizeof(fuse_link_in), hname, strlen(hname) + 1);
+                auto lk_dec = filter.on_request(lk.data(), lk.size());
+                check(lk_dec.synth_error && lk_dec.error_code == ENOENT, "bucket link hidden -> ENOENT");
+
+                // FUSE_UNLINK & FUSE_RMDIR -> ENOENT
+                for (uint32_t rmop : {uint32_t(FUSE_UNLINK), uint32_t(FUSE_RMDIR)}) {
+                    std::vector<uint8_t> rm(sizeof(fuse_in_header) + strlen(hname) + 1, 0);
+                    auto* rmh = reinterpret_cast<fuse_in_header*>(rm.data());
+                    rmh->len = static_cast<uint32_t>(rm.size()); rmh->opcode = rmop; rmh->unique = next_unique++; rmh->nodeid = bucket_nid; rmh->uid = 10050;
+                    memcpy(rm.data() + sizeof(fuse_in_header), hname, strlen(hname) + 1);
+                    auto rm_dec = filter.on_request(rm.data(), rm.size());
+                    check(rm_dec.synth_error && rm_dec.error_code == ENOENT, "bucket unlink/rmdir hidden -> ENOENT");
+                }
+            }
+        }
+
+        // FUSE_RENAME2 destination: Android/data (310) -> ENOENT, Android/media (300) -> EACCES
+        {
+            const char* oldn = "src.tmp";
+            const char* newn = "com.hidden.app";
+            for (const auto& [dst_nid, expected_err] : {std::pair<uint64_t, int32_t>{310, ENOENT}, {300, EACCES}}) {
+                std::vector<uint8_t> rn(sizeof(fuse_in_header) + sizeof(fuse_rename2_in) + strlen(oldn) + 1 + strlen(newn) + 1, 0);
+                auto* rh = reinterpret_cast<fuse_in_header*>(rn.data());
+                rh->len = static_cast<uint32_t>(rn.size()); rh->opcode = FUSE_RENAME2; rh->unique = next_unique++; rh->nodeid = 999; rh->uid = 10050;
+                uint64_t newdir = dst_nid;
+                memcpy(rn.data() + sizeof(fuse_in_header), &newdir, sizeof(newdir));
+                memcpy(rn.data() + sizeof(fuse_in_header) + sizeof(fuse_rename2_in), oldn, strlen(oldn) + 1);
+                memcpy(rn.data() + sizeof(fuse_in_header) + sizeof(fuse_rename2_in) + strlen(oldn) + 1, newn, strlen(newn) + 1);
+                auto rdec = filter.on_request(rn.data(), rn.size());
+                check(rdec.synth_error && rdec.error_code == expected_err, "rename2 dst errno matches bucket baseline");
+            }
+        }
+
+        // FUSE_READDIRPLUS on Android/data (310): strips hidden packages, zeroes kept timeouts, emits FUSE_FORGET.
+        fuse_in_header drd{};
+        drd.len = sizeof(drd); drd.opcode = FUSE_READDIRPLUS; drd.unique = 190; drd.nodeid = 310; drd.uid = 10050;
+        check(!filter.on_request(&drd, sizeof(drd)).synth_error, "data readdirplus tracked");
+        std::vector<uint8_t> drep(sizeof(fuse_out_header), 0);
+        append_direntplus(drep, 310, ".");
+        append_direntplus(drep, 200, "..");
+        append_direntplus(drep, 701, "com.visible.app");
+        append_direntplus(drep, 702, "com.hidden.app");
+        auto* doh = reinterpret_cast<fuse_out_header*>(drep.data());
+        doh->len = static_cast<uint32_t>(drep.size()); doh->error = 0; doh->unique = 190;
+        check(filter.on_reply(drep.data(), drep.size(), rewritten), "data readdirplus filtered");
+        std::vector<std::string> dnames;
+        size_t dpos = sizeof(fuse_out_header);
+        while (dpos < rewritten.size()) {
+            const auto* dp = reinterpret_cast<const fuse_direntplus*>(rewritten.data() + dpos);
+            std::string nm(reinterpret_cast<const char*>(rewritten.data() + dpos + FUSE_NAME_OFFSET_DIRENTPLUS), dp->dirent.namelen);
+            if (nm == "com.visible.app") {
+                check(dp->entry_out.entry_valid == 0 && dp->entry_out.attr_valid == 0, "data visible entry_valid zeroed");
+            }
+            dnames.push_back(nm);
+            dpos += FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + dp->dirent.namelen);
+        }
+        check(dnames.size() == 3 && dnames[2] == "com.visible.app", "data readdirplus stripped hidden pkg");
+        uint8_t dfbuf[128]{};
+        size_t dfn = filter.pop_synthetic_forget(dfbuf, sizeof(dfbuf));
+        check(dfn == sizeof(fuse_in_header) + sizeof(fuse_forget_in), "data synthetic forget emitted");
+        const auto* dfh = reinterpret_cast<const fuse_in_header*>(dfbuf);
+        check(dfh->opcode == FUSE_FORGET && dfh->nodeid == 702, "data synthetic forget targets 702");
+        check(filter.pop_synthetic_forget(dfbuf, sizeof(dfbuf)) == 0, "no extra forget left");
+    }
+
+    // 9) Android fuse-bpf FUSE_POSTFILTER (0x20000) opcode masking:
+    //    do_lookup_postfilter sends <name>\0 + fuse_entry_out(128) + fuse_entry_bpf_out(32)
+    {
+        constexpr uint32_t kFusePostfilter = 0x20000u;
+        constexpr size_t kBpfOutBytes = 32u;
+        auto make_bpf_lookup_req = [&](uint64_t unique, uint64_t parent, uint32_t uid, const char* name) {
+            const size_t nlen = strlen(name) + 1;
+            std::vector<uint8_t> req(sizeof(fuse_in_header) + nlen + sizeof(fuse_entry_out) + kBpfOutBytes, 0);
+            auto* h = reinterpret_cast<fuse_in_header*>(req.data());
+            h->len = static_cast<uint32_t>(req.size());
+            h->opcode = FUSE_LOOKUP | kFusePostfilter;
+            h->unique = unique;
+            h->nodeid = parent;
+            h->uid = uid;
+            memcpy(req.data() + sizeof(fuse_in_header), name, nlen);
+            return req;
+        };
+        auto make_bpf_lookup_reply = [&](uint64_t unique, uint64_t nodeid, uint8_t marker) {
+            std::vector<uint8_t> rep(sizeof(fuse_out_header) + sizeof(fuse_entry_out) + kBpfOutBytes, 0);
+            auto* oh = reinterpret_cast<fuse_out_header*>(rep.data());
+            oh->len = static_cast<uint32_t>(rep.size());
+            oh->error = 0;
+            oh->unique = unique;
+            auto* e = reinterpret_cast<fuse_entry_out*>(rep.data() + sizeof(fuse_out_header));
+            e->nodeid = nodeid;
+            e->entry_valid = 60;
+            e->entry_valid_nsec = 123;
+            e->attr_valid = 60;
+            e->attr_valid_nsec = 456;
+            memset(rep.data() + sizeof(fuse_out_header) + sizeof(fuse_entry_out), marker, kBpfOutBytes);
+            return rep;
+        };
+        auto append_dirent = [](std::vector<uint8_t>& buf, uint64_t ino, const char* name) {
+            const uint32_t namelen = static_cast<uint32_t>(strlen(name));
+            const size_t rec = FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + namelen);
+            const size_t start = buf.size();
+            buf.resize(start + rec, 0);
+            auto* de = reinterpret_cast<fuse_dirent*>(buf.data() + start);
+            de->ino = ino;
+            de->off = 1;
+            de->namelen = namelen;
+            de->type = 4;
+            memcpy(buf.data() + start + FUSE_NAME_OFFSET, name, namelen);
+        };
+
+        // Learn 0(1000) -> Android(1001) -> data(1002) and obb(1003) via FUSE_LOOKUP | FUSE_POSTFILTER
+        auto r0 = make_bpf_lookup_req(200, FUSE_ROOT_ID, 10060, "0");
+        check(!filter.on_request(r0.data(), r0.size()).synth_error, "bpf lookup 0");
+        auto p0 = make_bpf_lookup_reply(200, 1000, 0xA0);
+        check(!filter.on_reply(p0.data(), p0.size(), rewritten), "bpf reply 0 untouched");
+
+        auto r1 = make_bpf_lookup_req(201, 1000, 10060, "Android");
+        check(!filter.on_request(r1.data(), r1.size()).synth_error, "bpf lookup Android");
+        auto p1 = make_bpf_lookup_reply(201, 1001, 0xA1);
+        check(!filter.on_reply(p1.data(), p1.size(), rewritten), "bpf reply Android untouched");
+
+        auto rd = make_bpf_lookup_req(202, 1001, 10060, "data");
+        check(!filter.on_request(rd.data(), rd.size()).synth_error, "bpf lookup data");
+        auto pd = make_bpf_lookup_reply(202, 1002, 0xA2);
+        check(filter.on_reply(pd.data(), pd.size(), rewritten), "bpf reply data detaches fuse-bpf");
+        {
+            constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+            check(rewritten.size() == kBaseLen + sizeof(FuseEntryBpfOut), "bpf data reply size");
+            const auto* oh = reinterpret_cast<const fuse_out_header*>(rewritten.data());
+            check(oh->len == rewritten.size(), "bpf data out_hdr len");
+            FuseEntryBpfOut bo{};
+            memcpy(&bo, rewritten.data() + kBaseLen, sizeof(bo));
+            check(bo.backing_action == kFuseActionRemove && bo.backing_fd == 0 &&
+                  bo.bpf_action == kFuseActionRemove && bo.bpf_fd == 0,
+                  "bpf data reply sets FUSE_ACTION_REMOVE");
+        }
+
+        // Also verify postfilter reply with only 128B fuse_entry_out appends 32B FUSE_ACTION_REMOVE
+        auto rd2 = make_bpf_lookup_req(206, 1001, 10060, "data");
+        check(!filter.on_request(rd2.data(), rd2.size()).synth_error, "bpf lookup data short reply");
+        auto pd2 = make_lookup_reply(206, 1002);
+        check(filter.on_reply(pd2.data(), pd2.size(), rewritten), "bpf short data reply appends remove");
+        {
+            constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+            check(rewritten.size() == kBaseLen + sizeof(FuseEntryBpfOut), "bpf short data reply size");
+            const auto* oh = reinterpret_cast<const fuse_out_header*>(rewritten.data());
+            check(oh->len == rewritten.size(), "bpf short data out_hdr len");
+            FuseEntryBpfOut bo{};
+            memcpy(&bo, rewritten.data() + kBaseLen, sizeof(bo));
+            check(bo.backing_action == kFuseActionRemove && bo.backing_fd == 0 &&
+                  bo.bpf_action == kFuseActionRemove && bo.bpf_fd == 0,
+                  "bpf short data reply sets FUSE_ACTION_REMOVE");
+        }
+
+        auto ro = make_bpf_lookup_req(203, 1001, 10060, "obb");
+        check(!filter.on_request(ro.data(), ro.size()).synth_error, "bpf lookup obb");
+        auto po = make_bpf_lookup_reply(203, 1003, 0xA3);
+        check(filter.on_reply(po.data(), po.size(), rewritten), "bpf reply obb detaches fuse-bpf");
+        {
+            constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+            check(rewritten.size() == kBaseLen + sizeof(FuseEntryBpfOut), "bpf obb reply size");
+            const auto* oh = reinterpret_cast<const fuse_out_header*>(rewritten.data());
+            check(oh->len == rewritten.size(), "bpf obb out_hdr len");
+            FuseEntryBpfOut bo{};
+            memcpy(&bo, rewritten.data() + kBaseLen, sizeof(bo));
+            check(bo.backing_action == kFuseActionRemove && bo.backing_fd == 0 &&
+                  bo.bpf_action == kFuseActionRemove && bo.bpf_fd == 0,
+                  "bpf obb reply sets FUSE_ACTION_REMOVE");
+        }
+
+        // Plain FUSE_LOOKUP (without 0x20000) for "data" with trailing 32B fuse_entry_bpf_out strips tail
+        auto rplain = make_lookup_req(207, 1001, 10060, "data");
+        check(!filter.on_request(rplain.data(), rplain.size()).synth_error, "plain lookup data");
+        auto pplain = make_bpf_lookup_reply(207, 1002, 0xC3);
+        check(filter.on_reply(pplain.data(), pplain.size(), rewritten), "plain data reply strips bpf_out");
+        {
+            constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+            check(rewritten.size() == kBaseLen, "plain data stripped size == 144");
+            const auto* oh = reinterpret_cast<const fuse_out_header*>(rewritten.data());
+            check(oh->len == kBaseLen, "plain data stripped out_hdr len == 144");
+        }
+
+        // Unscoped lookup on data/com.hidden.app zeroes timeouts while preserving fuse_entry_bpf_out verbatim
+        auto ru = make_bpf_lookup_req(204, 1002, 10060, "com.hidden.app");
+        check(!filter.on_request(ru.data(), ru.size()).synth_error, "bpf unscoped data lookup allowed");
+        auto pu = make_bpf_lookup_reply(204, 1004, 0x5B);
+        check(filter.on_reply(pu.data(), pu.size(), rewritten), "bpf pkg_dir disables dcache");
+        check(rewritten.size() == pu.size(), "bpf reply size preserved");
+        const auto* be = reinterpret_cast<const fuse_entry_out*>(rewritten.data() + sizeof(fuse_out_header));
+        check(be->entry_valid == 0 && be->entry_valid_nsec == 0 && be->attr_valid == 0 && be->attr_valid_nsec == 0,
+              "bpf pkg_dir zeroed timeouts");
+        const uint8_t* tail = rewritten.data() + sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+        for (size_t i = 0; i < kBpfOutBytes; ++i) {
+            check(tail[i] == 0x5B, "bpf trailing fuse_entry_bpf_out preserved");
+        }
+
+        // Scoped lookup on data/COM.HIDDEN.APP -> ENOENT
+        auto rs = make_bpf_lookup_req(205, 1002, 10050, "COM.HIDDEN.APP");
+        auto ds = filter.on_request(rs.data(), rs.size());
+        check(ds.synth_error && ds.error_code == ENOENT, "bpf scoped lookup -> ENOENT");
+
+        // Scoped FUSE_MKDIR on data/com.hidden.app and obb/com.hidden.app -> ENOENT
+        for (uint64_t bnid : {uint64_t(1002), uint64_t(1003)}) {
+            const char* hname = "com.hidden.app";
+            std::vector<uint8_t> mk(sizeof(fuse_in_header) + sizeof(fuse_mkdir_in) + strlen(hname) + 1, 0);
+            auto* mh = reinterpret_cast<fuse_in_header*>(mk.data());
+            mh->len = static_cast<uint32_t>(mk.size());
+            mh->opcode = FUSE_MKDIR;
+            mh->unique = 210 + bnid;
+            mh->nodeid = bnid;
+            mh->uid = 10050;
+            memcpy(mk.data() + sizeof(fuse_in_header) + sizeof(fuse_mkdir_in), hname, strlen(hname) + 1);
+            auto mdec = filter.on_request(mk.data(), mk.size());
+            check(mdec.synth_error && mdec.error_code == ENOENT, "bpf bucket mkdir hidden -> ENOENT");
+        }
+
+        // FUSE_READDIR | FUSE_POSTFILTER on data (1002) strips hidden entries
+        fuse_in_header rdr{};
+        rdr.len = sizeof(rdr);
+        rdr.opcode = FUSE_READDIR | kFusePostfilter;
+        rdr.unique = 220;
+        rdr.nodeid = 1002;
+        rdr.uid = 10050;
+        check(!filter.on_request(&rdr, sizeof(rdr)).synth_error, "bpf readdir tracked");
+        std::vector<uint8_t> rrep(sizeof(fuse_out_header), 0);
+        append_dirent(rrep, 1002, ".");
+        append_dirent(rrep, 1001, "..");
+        append_dirent(rrep, 1010, "com.visible.app");
+        append_dirent(rrep, 1011, "com.hidden.app");
+        auto* roh = reinterpret_cast<fuse_out_header*>(rrep.data());
+        roh->len = static_cast<uint32_t>(rrep.size());
+        roh->error = 0;
+        roh->unique = 220;
+        check(filter.on_reply(rrep.data(), rrep.size(), rewritten), "bpf readdir filtered");
+        std::vector<std::string> rnames;
+        size_t rpos = sizeof(fuse_out_header);
+        while (rpos < rewritten.size()) {
+            const auto* de = reinterpret_cast<const fuse_dirent*>(rewritten.data() + rpos);
+            rnames.emplace_back(reinterpret_cast<const char*>(rewritten.data() + rpos + FUSE_NAME_OFFSET), de->namelen);
+            rpos += FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + de->namelen);
+        }
+        check(rnames.size() == 3 && rnames[0] == "." && rnames[1] == ".." && rnames[2] == "com.visible.app",
+              "bpf readdir stripped hidden package");
+    }
+
+    // 10) Hot-reload shared memory removing com.hidden.app -> 10050 immediately allowed!
     write_rules_to_shm(rw, {CallerRules{10050, {"com.secret.tool"}}});
     auto req6 = make_lookup_req(90, 300, 10050, "com.hidden.app");
     check(!filter.on_request(req6.data(), req6.size()).synth_error, "hot-reloaded shm un-hides package immediately");

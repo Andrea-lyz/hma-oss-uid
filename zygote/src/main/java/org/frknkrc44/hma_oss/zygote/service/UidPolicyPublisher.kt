@@ -370,10 +370,26 @@ class UidPolicyPublisher(
             val diagnostics = mutableMapOf<String, String>()
             val newOwnerUidMap = mutableMapOf<Pair<Int, String>, Int>()
             val mediaLines = mutableListOf<String>()
+            val configuredCandidatePkgs = buildSet {
+                for (template in snapshot.templates.values) {
+                    for (pkg in template.appList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }
+                for (appCfg in snapshot.scope.values) {
+                    for (pkg in appCfg.extraAppList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                    for (pkg in appCfg.extraOppositeAppList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }
+            }
 
             binderLocalScope {
                 for (user in UserManagerUtils.userIds) {
                     val apps = service.pms.getInstalledApplicationsCompat(0L, user)
+                    val installedPkgs = apps.mapTo(HashSet()) { it.packageName }
                     val userPkgDir = byPkgRoot?.let {
                         File(it, user.toString()).apply {
                             mkdirs()
@@ -407,14 +423,25 @@ class UidPolicyPublisher(
                         // MediaProvider FUSE hiding applies to all non-excluded scoped user apps
                         // even when userspace UID seccomp filtering is OFF or yielded to Tosya.
                         if (group.none { it.isSystemApp() || it.packageName in excluded }) {
-                            val hiddenMediaPkgs = apps.asSequence()
+                            val groupPkgs = group.mapTo(HashSet()) { it.packageName }
+                            val hiddenInstalledPkgs = apps.asSequence()
                                 .filter { target ->
                                     target.uid != uid &&
                                         scopedInGroup.any { caller ->
                                             service.shouldHide(caller.packageName, target.packageName)
                                         }
                                 }
-                                .map { it.packageName.lowercase(Locale.ROOT) }
+                                .map { it.packageName }
+                            val hiddenUninstalledPkgs = configuredCandidatePkgs.asSequence()
+                                .filter { pkg ->
+                                    pkg !in installedPkgs &&
+                                        pkg !in groupPkgs &&
+                                        scopedInGroup.any { caller ->
+                                            service.shouldHide(caller.packageName, pkg)
+                                        }
+                                }
+                            val hiddenMediaPkgs = (hiddenInstalledPkgs + hiddenUninstalledPkgs)
+                                .map { it.lowercase(Locale.ROOT) }
                                 .distinct()
                                 .sorted()
                                 .toList()

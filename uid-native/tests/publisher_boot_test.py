@@ -120,7 +120,9 @@ class HMAService {
     fun shouldHide(caller: String, target: String): Boolean {
         onQuery?.invoke()
         check(providerReady) { "Cannot access system provider: 'settings' before system providers are installed!" }
-        return target == "com.example.HiddenApp"
+        return target == "com.example.HiddenApp" ||
+            target == "com.removed.TemplatePkg" ||
+            target == "com.removed.ExtraPkg"
     }
 }
 ''',
@@ -253,6 +255,32 @@ fun main(args: Array<String>) {
         check(p.status.startsWith("ERROR IllegalStateException: Cannot access system provider"))
         check(c.now == 14000L)
         s.providerReady = true; p.schedule(); c.drain(); check(p.status == "READY 1")
+    }
+    scenario("uninstalled-configured-hidden-in-media-scope") { s, c, p, _, mediaDir ->
+        SystemProperties.boot = true; s.providerReady = true
+        s.config = JsonConfig(
+            uidFilterEnabled = true,
+            scope = mapOf(
+                "com.example.caller" to AppConfig(
+                    extraAppList = listOf("com.removed.ExtraPkg", "com.removed.VisiblePkg", " "),
+                    extraOppositeAppList = listOf("com.example.caller"),
+                    applyTemplates = listOf("tpl"),
+                ),
+            ),
+            templates = mapOf(
+                "tpl" to icu.nullptr.hidemyapplist.common.Template(
+                    isWhitelist = false,
+                    appList = setOf("com.removed.TemplatePkg", "com.removed.NotHidden"),
+                ),
+            ),
+        )
+        p.schedule(); c.drain()
+        val mActive = File(mediaDir, "active").readText().trim().split(' ')
+        check(mActive[0] == "boot-current")
+        val rules = File(mediaDir, mActive[1] + "/rules.txt").readText()
+        check(rules == "HMA_MEDIA_1\\n10050 com.example.hiddenapp com.removed.extrapkg com.removed.templatepkg\\n") {
+            "Unexpected media rules: $rules"
+        }
     }
     println("PASS all publisher HMA_UID_4 + Tosya + isolated + media_scope scenarios")
 }

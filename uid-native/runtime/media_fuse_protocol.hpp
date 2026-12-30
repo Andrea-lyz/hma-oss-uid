@@ -16,6 +16,18 @@ static_assert(sizeof(fuse_in_header) == 40, "Linux FUSE in_header ABI");
 static_assert(sizeof(fuse_out_header) == 16, "Linux FUSE out_header ABI");
 static_assert(sizeof(fuse_entry_out) == 128, "Linux FUSE entry_out ABI");
 
+// Android FUSE-BPF UAPI constants/layout (from <linux/android_fuse.h>).
+constexpr uint32_t kFusePostfilter = 0x20000u;
+constexpr uint64_t kFuseActionRemove = 1u;
+
+struct FuseEntryBpfOut {
+    uint64_t backing_action;
+    uint64_t backing_fd;
+    uint64_t bpf_action;
+    uint64_t bpf_fd;
+};
+static_assert(sizeof(FuseEntryBpfOut) == 32, "Android fuse_entry_bpf_out ABI");
+
 inline bool eq_icase_ascii(const char* a, size_t alen, const char* b) noexcept {
     const size_t blen = strlen(b);
     if (alen != blen) return false;
@@ -27,6 +39,12 @@ inline bool eq_icase_ascii(const char* a, size_t alen, const char* b) noexcept {
         if (ca != cb) return false;
     }
     return true;
+}
+
+inline bool is_android_pkg_bucket(const char* name, size_t len) noexcept {
+    return eq_icase_ascii(name, len, "media") ||
+           eq_icase_ascii(name, len, "data") ||
+           eq_icase_ascii(name, len, "obb");
 }
 
 inline bool is_all_digits(const char* s, size_t len) noexcept {
@@ -55,7 +73,7 @@ inline bool extract_cstr(const char* base, size_t avail, const char*& out_str, s
     return out_len > 0;
 }
 
-// Pure FUSE wire-protocol filter for hiding /storage/.../Android/media/<pkg>.
+// Pure FUSE wire-protocol filter for hiding /storage/.../Android/{media,data,obb}/<pkg>.
 // Uses only stable Linux UAPI <linux/fuse.h> messages; independent of MediaProvider internals.
 template <typename PolicyPredicate>
 class FuseMediaFilter {
@@ -64,9 +82,14 @@ public:
         unknown = 0,
         user_dir,
         android_dir,
-        media_dir,
+        media_dir,    // Android/media
+        app_data_dir, // Android/data, Android/obb
         pkg_dir,
     };
+
+    static bool is_pkg_bucket_role(NodeRole role) noexcept {
+        return role == NodeRole::media_dir || role == NodeRole::app_data_dir;
+    }
 
     struct NodeInfo {
         NodeRole role = NodeRole::unknown;
@@ -80,6 +103,7 @@ public:
         uint64_t parent_nodeid = 0;
         NodeRole parent_role = NodeRole::unknown;
         std::string name_lower;
+        bool is_postfilter = false;
     };
 
     struct ReadDecision {
@@ -131,7 +155,9 @@ public:
 
         const char* payload = reinterpret_cast<const char*>(in + 1);
         const size_t payload_len = in->len - sizeof(fuse_in_header);
-        const uint32_t op = in->opcode;
+        // Android fuse-bpf sets FUSE_PREFILTER (0x10000) / FUSE_POSTFILTER (0x20000)
+        // in the upper 16 bits of in->opcode; libfuse masks with 0xffff for dispatch.
+        const uint32_t op = in->opcode & 0xffffu;
 
         if (op == FUSE_DESTROY) {
             std::lock_guard<std::mutex> lock(mu_);
@@ -193,61 +219,71 @@ public:
             return dec;
         }
 
-        // Lookup under ROOT / user_dir / android_dir / media_dir.
+        // Lookup under ROOT / user_dir / android_dir / media_dir / app_data_dir.
         if (op == FUSE_LOOKUP) {
             const char* name = nullptr;
             size_t name_len = 0;
             if (!extract_cstr(payload, payload_len, name, name_len)) return dec;
+            const bool is_postfilter = (in->opcode & kFusePostfilter) != 0u;
 
-            if (node_role == NodeRole::media_dir) {
+            if (is_pkg_bucket_role(node_role)) {
                 if (policy_.is_hidden(in->uid, name, name_len)) {
                     dec.synth_error = true;
                     dec.error_code = ENOENT;
                     dec.unique = in->unique;
                     return dec;
                 }
-                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, lower_ascii(name, name_len)});
+                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, lower_ascii(name, name_len), is_postfilter});
                 return dec;
             }
 
             if (is_root && (is_all_digits(name, name_len) || eq_icase_ascii(name, name_len, "Android"))) {
-                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, NodeRole::unknown, lower_ascii(name, name_len)});
+                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, NodeRole::unknown, lower_ascii(name, name_len), is_postfilter});
             } else if (node_role == NodeRole::user_dir && eq_icase_ascii(name, name_len, "Android")) {
-                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, "android"});
-            } else if (node_role == NodeRole::android_dir && eq_icase_ascii(name, name_len, "media")) {
-                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, "media"});
+                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, "android", is_postfilter});
+            } else if (node_role == NodeRole::android_dir && is_android_pkg_bucket(name, name_len)) {
+                track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, lower_ascii(name, name_len), is_postfilter});
             }
             return dec;
         }
 
-        // Directory listing on ROOT / user_dir / android_dir / media_dir:
-        // - ROOT/user_dir/android_dir READDIRPLUS can populate Android and media inodes without FUSE_LOOKUP.
-        // - media_dir READDIRPLUS must be tracked for ALL callers to zero entry_valid and prevent dcache leaks.
+        // Directory listing on ROOT / user_dir / android_dir / media_dir / app_data_dir:
+        // - ROOT/user_dir/android_dir READDIRPLUS can populate Android and bucket inodes without FUSE_LOOKUP.
+        // - media_dir/app_data_dir READDIRPLUS must be tracked for ALL callers to zero entry_valid and prevent dcache leaks.
         if (op == FUSE_READDIRPLUS &&
             (is_root || node_role == NodeRole::user_dir ||
-             node_role == NodeRole::android_dir || node_role == NodeRole::media_dir)) {
+             node_role == NodeRole::android_dir || is_pkg_bucket_role(node_role))) {
             track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, ""});
             return dec;
         }
-        if (op == FUSE_READDIR && node_role == NodeRole::media_dir && policy_.has_rules_for(in->uid)) {
+        if (op == FUSE_READDIR && is_pkg_bucket_role(node_role) && policy_.has_rules_for(in->uid)) {
             track_pending(in->unique, PendingReq{op, in->uid, in->nodeid, node_role, ""});
             return dec;
         }
 
-        // Prevent mkdir/create/mknod EEXIST oracles and unlink/rmdir probes on Android/media/<hidden>.
-        if (node_role == NodeRole::media_dir) {
+        // Match each bucket's exact plain-FUSE non-existent baseline:
+        // - Android/media: mkdir/create/mknod/symlink/link -> EACCES, unlink/rmdir -> ENOENT.
+        // - Android/data & Android/obb (with fuse-bpf detached): all ops -> ENOENT.
+        if (is_pkg_bucket_role(node_role)) {
+            const int32_t create_err = (node_role == NodeRole::app_data_dir) ? ENOENT : EACCES;
             const char* name = nullptr;
             size_t name_len = 0;
             int32_t deny_err = 0;
             if (op == FUSE_MKDIR && payload_len > sizeof(fuse_mkdir_in)) {
                 if (extract_cstr(payload + sizeof(fuse_mkdir_in), payload_len - sizeof(fuse_mkdir_in), name, name_len))
-                    deny_err = EACCES;
+                    deny_err = create_err;
             } else if (op == FUSE_CREATE && payload_len > sizeof(fuse_create_in)) {
                 if (extract_cstr(payload + sizeof(fuse_create_in), payload_len - sizeof(fuse_create_in), name, name_len))
-                    deny_err = EACCES;
+                    deny_err = create_err;
             } else if (op == FUSE_MKNOD && payload_len > sizeof(fuse_mknod_in)) {
                 if (extract_cstr(payload + sizeof(fuse_mknod_in), payload_len - sizeof(fuse_mknod_in), name, name_len))
-                    deny_err = EACCES;
+                    deny_err = create_err;
+            } else if (op == FUSE_SYMLINK && payload_len > 0) {
+                if (extract_cstr(payload, payload_len, name, name_len))
+                    deny_err = create_err;
+            } else if (op == FUSE_LINK && payload_len > sizeof(fuse_link_in)) {
+                if (extract_cstr(payload + sizeof(fuse_link_in), payload_len - sizeof(fuse_link_in), name, name_len))
+                    deny_err = create_err;
             } else if ((op == FUSE_UNLINK || op == FUSE_RMDIR) && payload_len > 0) {
                 if (extract_cstr(payload, payload_len, name, name_len))
                     deny_err = ENOENT;
@@ -260,7 +296,7 @@ public:
             }
         }
 
-        // Prevent rename probes into or out of Android/media/<hidden>.
+        // Prevent rename probes into or out of Android/{media,data,obb}/<hidden>.
         if (op == FUSE_RENAME || op == FUSE_RENAME2) {
             const size_t hdr_sz = (op == FUSE_RENAME) ? sizeof(fuse_rename_in) : sizeof(fuse_rename2_in);
             if (payload_len > hdr_sz) {
@@ -269,7 +305,7 @@ public:
                 const char* oldname = nullptr;
                 size_t oldlen = 0;
                 if (extract_cstr(payload + hdr_sz, payload_len - hdr_sz, oldname, oldlen)) {
-                    if (node_role == NodeRole::media_dir && policy_.is_hidden(in->uid, oldname, oldlen)) {
+                    if (is_pkg_bucket_role(node_role) && policy_.is_hidden(in->uid, oldname, oldlen)) {
                         dec.synth_error = true;
                         dec.error_code = ENOENT;
                         dec.unique = in->unique;
@@ -286,9 +322,9 @@ public:
                             auto it = nodes_.find(newdir);
                             if (it != nodes_.end()) new_role = it->second.role;
                         }
-                        if (new_role == NodeRole::media_dir && policy_.is_hidden(in->uid, newname, newlen)) {
+                        if (is_pkg_bucket_role(new_role) && policy_.is_hidden(in->uid, newname, newlen)) {
                             dec.synth_error = true;
-                            dec.error_code = EACCES;
+                            dec.error_code = (new_role == NodeRole::app_data_dir) ? ENOENT : EACCES;
                             dec.unique = in->unique;
                             return dec;
                         }
@@ -338,7 +374,10 @@ public:
                 child_role = NodeRole::android_dir;
             } else if (req.parent_role == NodeRole::android_dir && req.name_lower == "media") {
                 child_role = NodeRole::media_dir;
-            } else if (req.parent_role == NodeRole::media_dir) {
+            } else if (req.parent_role == NodeRole::android_dir &&
+                       (req.name_lower == "data" || req.name_lower == "obb")) {
+                child_role = NodeRole::app_data_dir;
+            } else if (is_pkg_bucket_role(req.parent_role)) {
                 child_role = NodeRole::pkg_dir;
                 child_pkg = req.name_lower;
             }
@@ -346,6 +385,29 @@ public:
             if (child_role != NodeRole::unknown) {
                 std::lock_guard<std::mutex> lock(mu_);
                 record_node_locked(entry.nodeid, child_role, child_pkg, 1);
+            }
+
+            // Detach fuse-bpf from Android/data and Android/obb parent directories ONLY
+            // so child lookups take plain FUSE (dir.c negative-dentry conversion on -ENOENT
+            // -> FUSE_MKDIR -> -ENOENT matching absent baseline) while keeping owner passthrough.
+            if (child_role == NodeRole::app_data_dir) {
+                constexpr size_t kBaseLen = sizeof(fuse_out_header) + sizeof(fuse_entry_out);
+                if (req.is_postfilter) {
+                    const FuseEntryBpfOut remove_bpf{kFuseActionRemove, 0, kFuseActionRemove, 0};
+                    rewritten.resize(kBaseLen + sizeof(FuseEntryBpfOut));
+                    memcpy(rewritten.data(), orig, kBaseLen);
+                    memcpy(rewritten.data() + kBaseLen, &remove_bpf, sizeof(remove_bpf));
+                    reinterpret_cast<fuse_out_header*>(rewritten.data())->len =
+                        static_cast<uint32_t>(rewritten.size());
+                    return true;
+                }
+                if (body_len > sizeof(fuse_entry_out)) {
+                    rewritten.assign(orig, orig + kBaseLen);
+                    reinterpret_cast<fuse_out_header*>(rewritten.data())->len =
+                        static_cast<uint32_t>(rewritten.size());
+                    return true;
+                }
+                return false;
             }
 
             // Disable kernel dentry/attr caching for Android/media/<pkg> so every
@@ -394,7 +456,7 @@ public:
         if (req.opcode == FUSE_READDIRPLUS && body_len > 0) {
             // Structural parent READDIRPLUS (ROOT / user_dir / android_dir): passively learn node IDs
             // without rewriting the reply.
-            if (req.parent_role != NodeRole::media_dir) {
+            if (!is_pkg_bucket_role(req.parent_role)) {
                 size_t pos = 0;
                 std::vector<std::pair<uint64_t, NodeRole>> learned;
                 while (pos + FUSE_NAME_OFFSET_DIRENTPLUS <= body_len) {
@@ -415,6 +477,10 @@ public:
                         } else if (req.parent_role == NodeRole::android_dir &&
                                    eq_icase_ascii(name, dp.dirent.namelen, "media")) {
                             learned.emplace_back(dp.entry_out.nodeid, NodeRole::media_dir);
+                        } else if (req.parent_role == NodeRole::android_dir &&
+                                   (eq_icase_ascii(name, dp.dirent.namelen, "data") ||
+                                    eq_icase_ascii(name, dp.dirent.namelen, "obb"))) {
+                            learned.emplace_back(dp.entry_out.nodeid, NodeRole::app_data_dir);
                         }
                     }
                     pos += rec_size;
