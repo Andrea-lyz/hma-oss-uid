@@ -26,14 +26,13 @@ open class PmsHookTarget33 : PmsHookTargetBase() {
                 hookBefore(IPACKAGE_MANAGER_BASE_CLASS, "checkUidPermission", 2) { _, frame, result ->
                     val callerUid = Binder.getCallingUid()
                     val targetUid = frame.getArgument(2) as? Int
-                    val snapshot = config
                     if (UidPermissionVisibility.shouldDeny(
-                            callerUid, targetUid, snapshot.uidFilterEnabled, snapshot.uidFilterRevision,
+                            callerUid,
+                            targetUid,
                             { !pms.getPackagesForUid(targetUid!!).isNullOrEmpty() },
                             {
                                 getPackagesForUidLocal(callerUid).any { pkg ->
-                                    snapshot.scope[pkg]?.uidFilterForApp == true &&
-                                            service.isUidFilterEligiblePackage(pkg)
+                                    service.isHookEnabled(pkg)
                                 }
                             },
                         )) {

@@ -84,6 +84,22 @@ class ImmHook : IFrameworkHook {
         }
     }
 
+    /**
+     * Picks a non-hidden installed IME (preferring a visible system IME) when
+     * the currently selected IME is hidden from [caller] and InputMethodPreset is off.
+     */
+    fun getVisibleFallbackInputMethodInfo(caller: String): InputMethodInfo {
+        val visible = binderLocalScope {
+            imManager?.inputMethodList?.filterNot { service.shouldHide(caller, it.packageName) }
+        }.orEmpty()
+        return visible.firstOrNull { it.packageName in systemApps }
+            ?: visible.firstOrNull()
+            ?: getFakeInputMethodInfo(caller)
+    }
+
+    fun getVisibleFallbackInputMethodId(caller: String): String =
+        getVisibleFallbackInputMethodInfo(caller).id
+
     @Suppress("UNCHECKED_CAST")
     override fun load() {
         // OEMs (especially Samsung and Xiaomi) messes up whole framework code,
@@ -96,18 +112,29 @@ class ImmHook : IFrameworkHook {
                 ) { methodName, frame, hookData ->
                     val callingApps = getPackagesForUidLocal()
 
-                    val caller = callingApps.firstOrNull { callerIsSpoofed(it) }
-                    if (caller != null) {
-                        logD(TAG) { "@$methodName spoofed input method for $caller" }
+                    val spoofedCaller = callingApps.firstOrNull { callerIsSpoofed(it) }
+                    if (spoofedCaller != null) {
+                        logD(TAG) { "@$methodName spoofed input method for $spoofedCaller" }
 
-                        val fakeIMInfo = getFakeInputMethodInfo(caller)
+                        val fakeIMInfo = getFakeInputMethodInfo(spoofedCaller)
                         val userHandle = frame.getArgument(1) as Int
                         if (!isIMExists(fakeIMInfo.packageName, userHandle)) {
                             warnNotInstalledKeyboard(methodName, fakeIMInfo.packageName)
                         }
 
                         hookData.result = fakeIMInfo
-                        service.increaseSettingsFilterCount(caller)
+                        service.increaseSettingsFilterCount(spoofedCaller)
+                        return@hookAfter
+                    }
+
+                    // Even without InputMethodPreset, AOSP canCallerAccessInputMethod() unconditionally
+                    // returns true for the currently selected IME. Replace only if that IME is hidden.
+                    val scopedCaller = callingApps.firstOrNull { service.isHookEnabled(it) } ?: return@hookAfter
+                    val current = hookData.result as? InputMethodInfo ?: return@hookAfter
+                    if (service.shouldHide(scopedCaller, current.packageName)) {
+                        logD(TAG) { "@$methodName hiding selected IME ${current.packageName} from $scopedCaller" }
+                        hookData.result = getVisibleFallbackInputMethodInfo(scopedCaller)
+                        service.increaseSettingsFilterCount(scopedCaller)
                     }
                 }
             }
@@ -130,24 +157,10 @@ class ImmHook : IFrameworkHook {
 
                 logD(TAG) { "@$methodName: Caller ID: $callingUid" }
 
-                val returnType = frame.returnType
-                if (returnType.simpleName == "InputMethodInfoSafeList") {
-                    val inList = callStaticMethod(
-                        currentResult.javaClass,
-                        "extractFrom",
-                        currentResult
-                    ) as List<InputMethodInfo>
-
-                    val newImmList = calculateReturnedInputMethodList(callingUid, inList)
-
-                    hookData.result = returnType.getDeclaredMethod(
-                        "create",
-                        List::class.java,
-                    ).apply { isAccessible = true }.invoke(null, newImmList)
-                } else {
-                    hookData.result = calculateReturnedInputMethodList(
-                        callingUid, currentResult as List<InputMethodInfo>
-                    )
+                val inList = extractInputMethodList(frame.returnType, currentResult)
+                val newImmList = calculateReturnedInputMethodList(callingUid, inList)
+                if (newImmList !== inList) {
+                    hookData.result = wrapInputMethodList(frame.returnType, newImmList)
                 }
             }
 
@@ -157,29 +170,31 @@ class ImmHook : IFrameworkHook {
             ) { methodName, frame, hookData ->
                 val callingApps = getPackagesForUidLocal()
 
-                val caller = callingApps.firstOrNull { callerIsSpoofed(it) }
-                if (caller != null) {
-                    logD(TAG) { "@$methodName: spoofed input method for $caller" }
+                val spoofedCaller = callingApps.firstOrNull { callerIsSpoofed(it) }
+                if (spoofedCaller != null) {
+                    logD(TAG) { "@$methodName: spoofed input method for $spoofedCaller" }
 
-                    val fakeIMInfo = getFakeInputMethodInfo(caller)
+                    val fakeIMInfo = getFakeInputMethodInfo(spoofedCaller)
                     if (!isIMExists(fakeIMInfo.packageName)) {
                         warnNotInstalledKeyboard(methodName, fakeIMInfo.packageName)
                     }
 
-                    listOf(fakeIMInfo).let { list ->
-                        val returnType = frame.returnType
-                        hookData.result =
-                            if (returnType.simpleName == "InputMethodInfoSafeList") {
-                                returnType.getDeclaredMethod(
-                                    "create",
-                                    List::class.java,
-                                ).apply { isAccessible = true }.invoke(null, list)
-                            } else {
-                                list
-                            }
-                    }
+                    hookData.result = wrapInputMethodList(frame.returnType, listOf(fakeIMInfo))
+                    service.increaseSettingsFilterCount(spoofedCaller)
+                    return@hookAfter
+                }
 
-                    service.increaseSettingsFilterCount(caller)
+                // Without InputMethodPreset, still hide any hidden IME package (including selected IME).
+                val scopedCaller = callingApps.firstOrNull { service.isHookEnabled(it) } ?: return@hookAfter
+                val currentResult = hookData.result ?: return@hookAfter
+                val inList = extractInputMethodList(frame.returnType, currentResult)
+                val filtered = inList.filterNot { service.shouldHide(scopedCaller, it.packageName) }
+                val removed = inList.size - filtered.size
+                if (removed > 0) {
+                    logD(TAG) { "@$methodName: filtered $removed hidden enabled IME(s) for $scopedCaller" }
+                    val output = filtered.ifEmpty { listOf(getVisibleFallbackInputMethodInfo(scopedCaller)) }
+                    hookData.result = wrapInputMethodList(frame.returnType, output)
+                    service.increaseSettingsFilterCount(scopedCaller, removed)
                 }
             }
 
@@ -204,11 +219,11 @@ class ImmHook : IFrameworkHook {
                     "getEnabledInputMethodSubtypeList"
                 )
             ) { methodName, frame, hookData ->
-                val caller = getPackagesForUidLocal().firstOrNull {
-                    callerIsSpoofed(it)
-                } ?: return@hookAfter
-
-                logD(TAG) { "@$methodName: spoofed input method subtype for $caller" }
+                val callingApps = getPackagesForUidLocal()
+                val spoofedCaller = callingApps.firstOrNull { callerIsSpoofed(it) }
+                val caller = spoofedCaller
+                    ?: callingApps.firstOrNull { service.isHookEnabled(it) }
+                    ?: return@hookAfter
 
                 fun setReturn(list: List<InputMethodSubtype>) {
                     val returnType = frame.returnType
@@ -224,28 +239,53 @@ class ImmHook : IFrameworkHook {
 
                 val imiId = frame.getArgument(1) as? String
                 if (imiId == null) {
-                    setReturn(Collections.emptyList())
+                    if (spoofedCaller != null) {
+                        logD(TAG) { "@$methodName: spoofed null imiId subtype for $spoofedCaller" }
+                        setReturn(Collections.emptyList())
+                    }
                     return@hookAfter
                 }
 
                 val pkg = imiId.substringBefore('/')
-
-                val enabledIMs = imManager?.enabledInputMethodList ?: emptyList()
                 if (service.shouldHide(caller, pkg)) {
-                    val list = mutableListOf<InputMethodSubtype>().apply {
-                        enabledIMs.forEach {
-                            for (i in 0 ..< it.subtypeCount) {
-                                add(it.getSubtypeAt(i))
+                    logD(TAG) { "@$methodName: hiding IME subtypes for $pkg from $caller" }
+                    if (spoofedCaller != null) {
+                        val enabledIMs = imManager?.enabledInputMethodList ?: emptyList()
+                        val list = mutableListOf<InputMethodSubtype>().apply {
+                            enabledIMs.forEach {
+                                if (!service.shouldHide(caller, it.packageName)) {
+                                    for (i in 0 ..< it.subtypeCount) {
+                                        add(it.getSubtypeAt(i))
+                                    }
+                                }
                             }
                         }
+                        setReturn(list)
+                    } else {
+                        setReturn(Collections.emptyList())
                     }
-                    setReturn(list)
-
                     service.increaseSettingsFilterCount(caller)
                 }
             }
         }
     }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractInputMethodList(returnType: Class<*>, result: Any): List<InputMethodInfo> =
+        if (returnType.simpleName == "InputMethodInfoSafeList") {
+            callStaticMethod(result.javaClass, "extractFrom", result) as List<InputMethodInfo>
+        } else {
+            result as List<InputMethodInfo>
+        }
+
+    private fun wrapInputMethodList(returnType: Class<*>, list: List<InputMethodInfo>): Any =
+        if (returnType.simpleName == "InputMethodInfoSafeList") {
+            returnType.getDeclaredMethod("create", List::class.java)
+                .apply { isAccessible = true }
+                .invoke(null, list)!!
+        } else {
+            list
+        }
 
     override fun handleSettings(
         caller: String,
@@ -335,33 +375,46 @@ class ImmHook : IFrameworkHook {
     ): List<InputMethodInfo> {
         logV(TAG) { "@getInputMethodList*calculator: $callingUid - Current: ${inList.map { it.component }}" }
 
-        val caller = getPackagesForUidLocal(callingUid)
-            .firstOrNull { callerIsSpoofed(it) } ?: return inList
+        val callingApps = getPackagesForUidLocal(callingUid)
+        val spoofedCaller = callingApps.firstOrNull { callerIsSpoofed(it) }
+        if (spoofedCaller != null) {
+            logD(TAG) { "@getInputMethodList: spoofed input method for $spoofedCaller" }
 
-        logD(TAG) { "@getInputMethodList: spoofed input method for $caller" }
-
-        val calculatedList = inList.filterNot { imInfo ->
-            service.shouldHide(caller, imInfo.packageName)
-        }
-
-        logV(TAG) { "@getInputMethodList*calculator: $callingUid - Calculated: ${calculatedList.map { it.component }}" }
-
-        val fakeIMInfo = getFakeInputMethodInfo(caller)
-        val imExists = isIMExists(fakeIMInfo.packageName)
-        val calcListHasIM = calculatedList.any { it.packageName == fakeIMInfo.packageName }
-        if (!(imExists && calcListHasIM)) {
-            if (!imExists) {
-                warnNotInstalledKeyboard("getInputMethodList*calculator", fakeIMInfo.packageName)
+            val calculatedList = inList.filterNot { imInfo ->
+                service.shouldHide(spoofedCaller, imInfo.packageName)
             }
 
-            if (!calcListHasIM) {
-                return (calculatedList + fakeIMInfo).sortedWith { info1, info2 ->
-                    info1.packageName.compareTo(info2.packageName)
+            logV(TAG) { "@getInputMethodList*calculator: $callingUid - Calculated: ${calculatedList.map { it.component }}" }
+
+            val fakeIMInfo = getFakeInputMethodInfo(spoofedCaller)
+            val imExists = isIMExists(fakeIMInfo.packageName)
+            val calcListHasIM = calculatedList.any { it.packageName == fakeIMInfo.packageName }
+            if (!(imExists && calcListHasIM)) {
+                if (!imExists) {
+                    warnNotInstalledKeyboard("getInputMethodList*calculator", fakeIMInfo.packageName)
+                }
+
+                if (!calcListHasIM) {
+                    return (calculatedList + fakeIMInfo).sortedWith { info1, info2 ->
+                        info1.packageName.compareTo(info2.packageName)
+                    }
                 }
             }
+
+            return calculatedList
         }
 
-        return calculatedList
+        val scopedCaller = callingApps.firstOrNull { service.isHookEnabled(it) } ?: return inList
+        val filtered = inList.filterNot { imInfo ->
+            service.shouldHide(scopedCaller, imInfo.packageName)
+        }
+        val removed = inList.size - filtered.size
+        if (removed > 0) {
+            logD(TAG) { "@getInputMethodList: filtered $removed hidden IME(s) for $scopedCaller" }
+            service.increaseSettingsFilterCount(scopedCaller, removed)
+            return filtered
+        }
+        return inList
     }
 
     private fun isIMExists(packageName: String, userId: Int = getCallingUser()): Boolean {

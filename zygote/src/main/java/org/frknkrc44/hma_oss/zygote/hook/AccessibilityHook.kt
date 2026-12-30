@@ -1,6 +1,7 @@
 package org.frknkrc44.hma_oss.zygote.hook
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
 import android.content.pm.ParceledListSlice
 import android.os.Build
 import android.os.IBinder
@@ -28,23 +29,25 @@ class AccessibilityHook : IFrameworkHook {
                 hookAfter(
                     ACCESSIBILITY_SERVICE_CLASS,
                     "getInstalledAccessibilityServiceList",
-                ) { methodName, _, hookData ->
+                ) { methodName, frame, hookData ->
                     val callingApps = getPackagesForUidLocal()
                     if (callingApps.isEmpty()) return@hookAfter
 
-                    @Suppress("UNCHECKED_CAST")
-                    val returnedList = hookData.result as? List<AccessibilityServiceInfo> ?: return@hookAfter
+                    val caller = callingApps.firstOrNull {
+                        callerIsSpoofed(it) || service.isHookEnabled(it)
+                    } ?: return@hookAfter
 
-                    val caller = callingApps.firstOrNull { callerIsSpoofed(it) } ?: return@hookAfter
-
-                    val newList = returnedList.filterNot { accInfo ->
-                        service.shouldHide(caller, accInfo.resolveInfo.getPackageName())
+                    val returnedList = extractServiceList(hookData.result) ?: return@hookAfter
+                    val newList = returnedList.filterNotTo(ArrayList()) { accInfo ->
+                        val pkg = extractPackageName(accInfo)
+                        pkg != null && service.shouldHide(caller, pkg)
                     }
 
                     val count = returnedList.size - newList.size
                     if (count > 0) {
-                        logD(TAG) { "@$methodName returning filtered list for ${callingApps.contentToString()}" }
-                        hookData.result = newList
+                        logD(TAG) { "@$methodName returning filtered list ($count hidden) for ${callingApps.contentToString()}" }
+                        hookData.result = wrapServiceList(frame.returnType, newList)
+                        service.increaseSettingsFilterCount(caller, count)
                     }
                 }
             }
@@ -56,16 +59,30 @@ class AccessibilityHook : IFrameworkHook {
                 val callingApps = getPackagesForUidLocal()
                 if (callingApps.isEmpty()) return@hookAfter
 
-                val caller = callingApps.firstOrNull { callerIsSpoofed(it) }
-                if (caller != null) {
+                val spoofedCaller = callingApps.firstOrNull { callerIsSpoofed(it) }
+                if (spoofedCaller != null) {
                     logD(TAG) { "@$methodName returning empty list for ${callingApps.contentToString()}" }
+                    hookData.result = wrapServiceList(frame.returnType, ArrayList())
+                    service.increaseSettingsFilterCount(spoofedCaller)
+                    return@hookAfter
+                }
 
-                    val returnedList = java.util.ArrayList<AccessibilityServiceInfo>()
-                    hookData.result = if ("Parcel" in frame.returnType.simpleName) {
-                        ParceledListSlice(returnedList)
-                    } else {
-                        returnedList
-                    }
+                // Even without AccessibilityPreset, strip hidden packages from enabled a11y services
+                // because AOSP getEnabledAccessibilityServiceList does not call pm.filterAppAccess().
+                val scopedCaller = callingApps.firstOrNull { service.isHookEnabled(it) } ?: return@hookAfter
+                val returnedList = extractServiceList(hookData.result) ?: return@hookAfter
+                if (returnedList.isEmpty()) return@hookAfter
+
+                val newList = returnedList.filterNotTo(ArrayList()) { accInfo ->
+                    val pkg = extractPackageName(accInfo)
+                    pkg != null && service.shouldHide(scopedCaller, pkg)
+                }
+
+                val removed = returnedList.size - newList.size
+                if (removed > 0) {
+                    logD(TAG) { "@$methodName filtered $removed hidden service(s) for $scopedCaller" }
+                    hookData.result = wrapServiceList(frame.returnType, newList)
+                    service.increaseSettingsFilterCount(scopedCaller, removed)
                 }
             }
 
@@ -122,6 +139,23 @@ class AccessibilityHook : IFrameworkHook {
                 }
             }
         }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractServiceList(result: Any?): List<AccessibilityServiceInfo>? = when (result) {
+        is List<*> -> result as? List<AccessibilityServiceInfo>
+        is ParceledListSlice<*> -> result.list as? List<AccessibilityServiceInfo>
+        else -> null
+    }
+
+    private fun wrapServiceList(returnType: Class<*>, list: ArrayList<AccessibilityServiceInfo>): Any =
+        if ("Parcel" in returnType.simpleName) ParceledListSlice(list) else list
+
+    private fun extractPackageName(info: AccessibilityServiceInfo): String? {
+        runCatching { info.resolveInfo?.getPackageName() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val id = info.id ?: return null
+        ComponentName.unflattenFromString(id)?.packageName?.takeIf { it.isNotEmpty() }?.let { return it }
+        return id.substringBefore('/').takeIf { it.isNotEmpty() }
     }
 
     private fun getClients(userId: Int): MutableSet<IBinder> {

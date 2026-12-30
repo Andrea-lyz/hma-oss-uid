@@ -12,6 +12,7 @@ import org.frknkrc44.hma_oss.zygote.util.ProcessParamsWrapper
 import org.frknkrc44.hma_oss.zygote.util.ServiceUtils.isAppDataIsolationEnabled
 import org.frknkrc44.hma_oss.zygote.util.ZLUtils.dumpArgTypes
 import org.frknkrc44.hma_oss.zygote.util.ZLUtils.dumpArgs
+import org.frknkrc44.hma_oss.zygote.util.ZLUtils.getIntField
 import org.frknkrc44.hma_oss.zygote.util.ZLUtils.setArgument
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.CONSTRUCTOR_METHOD_NAME
 import org.frknkrc44.hma_oss.zygote.util.ZygoteConstants.NATIVE_ZYGOTE_PROCESS_CLASS
@@ -88,7 +89,12 @@ class ZygoteHook : IFrameworkHook {
 
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private fun hookIntoZygoteProcessLegacy(frame: EmulatedStackFrame, args: Array<Any?>) {
-        val caller = args.lastOrNullWithType<String>() ?: return
+        val caller = args.lastOrNullWithType<String>()
+        val targetUid = args.getOrNull(3) as? Int
+        if (targetUid != null && targetUid % 100000 in 90000..99999) {
+            service.updateIsolatedProcessMapping(targetUid, caller)
+        }
+        if (caller == null) return
         val isHookEnabled = service.isHookEnabled(caller)
         if (!isHookEnabled) return
 
@@ -127,9 +133,20 @@ class ZygoteHook : IFrameworkHook {
      * This method is added on Android 17 QPR3 Beta 1
      */
     private fun hookIntoZygoteProcessModern(frame: EmulatedStackFrame, args: Array<Any?>) {
-        val processParams = ProcessParamsWrapper.wrap(args[1])
+        val paramsObj = args[1]
+        val processParams = ProcessParamsWrapper.wrap(paramsObj)
 
         val caller = processParams.packageName
+        val targetUid = paramsObj?.let { obj ->
+            runCatching {
+                obj.javaClass.getMethod("getUid").invoke(obj) as? Int
+            }.getOrElse {
+                runCatching { getIntField(obj, "mUid") }.getOrNull()
+            }
+        }
+        if (targetUid != null && targetUid % 100000 in 90000..99999) {
+            service.updateIsolatedProcessMapping(targetUid, caller)
+        }
         val isHookEnabled = service.isHookEnabled(caller)
         if (!isHookEnabled) return
 

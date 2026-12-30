@@ -430,6 +430,10 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }?.handleSettings(caller, replacement)
     }
 
+    fun getVisibleFallbackInputMethodId(caller: String): String? =
+        frameworkHooks.filterIsInstance<ImmHook>().firstOrNull()
+            ?.getVisibleFallbackInputMethodId(caller)
+
     fun getSpoofedSetting(caller: String?, name: String?, database: String): ReplacementItem? {
         if (caller == null || name == null) return null
 
@@ -990,9 +994,15 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
     override fun getUserProfiles() = binderLocalScope { UserManagerUtils.userIds }
 
-    override fun getUidFilterStatus() = uidPublisher.status
+    override fun getUidFilterStatus() = uidPublisher.effectiveStatus()
 
     override fun restartUidFilterTargets(): Int = uidPublisher.restartTargets()
+
+    fun updateIsolatedProcessMapping(isolatedUid: Int, ownerPackage: String?) {
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK && this::dataDir.isInitialized) {
+            uidPublisher.updateIsolatedProcessMapping(isolatedUid, ownerPackage)
+        }
+    }
 
     fun isUidFilterEligiblePackage(packageName: String): Boolean =
         managerWorkMode == Constants.MANAGER_WORK_MODE_OK &&

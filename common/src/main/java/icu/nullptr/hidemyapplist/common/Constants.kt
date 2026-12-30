@@ -21,6 +21,23 @@ object Constants {
     const val SETTINGS_SYSTEM = "system"
     const val SETTINGS_SECURE = "secure"
 
+    const val UID_FILTER_MODE_AUTO = "auto"
+    const val UID_FILTER_MODE_STATIC = "static"
+    const val UID_FILTER_MODE_NOTIFY = "notify"
+
+    fun normalizeUidFilterMode(mode: String?): String = when (mode?.lowercase()) {
+        UID_FILTER_MODE_STATIC -> UID_FILTER_MODE_STATIC
+        UID_FILTER_MODE_NOTIFY -> UID_FILTER_MODE_NOTIFY
+        else -> UID_FILTER_MODE_AUTO
+    }
+
+    fun normalizeUidFilterModeOverride(mode: String?): String? = when (mode?.lowercase()) {
+        UID_FILTER_MODE_AUTO -> UID_FILTER_MODE_AUTO
+        UID_FILTER_MODE_STATIC -> UID_FILTER_MODE_STATIC
+        UID_FILTER_MODE_NOTIFY -> UID_FILTER_MODE_NOTIFY
+        else -> null
+    }
+
     const val FAKE_INSTALLATION_SOURCE_DISABLED = 0
     const val FAKE_INSTALLATION_SOURCE_USER = 1
     const val FAKE_INSTALLATION_SOURCE_SYSTEM = 2

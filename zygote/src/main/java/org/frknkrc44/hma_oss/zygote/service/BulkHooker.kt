@@ -95,6 +95,39 @@ class BulkHooker {
         hookBeforeCommon(methodName, original, frame, hook)
     }
 
+    fun hookBeforeMatching(
+        clazz: String,
+        methodName: String,
+        predicate: (Executable) -> Boolean,
+        hook: HookCallback,
+    ) {
+        if (hooksWasCrashed) return
+        var curClazz = try {
+            SystemServerHook.classLoader.loadClass(clazz)
+        } catch (ex: ClassNotFoundException) {
+            logD(ZygoteEntry.TAG, ex) { "Class $clazz not found" }
+            return
+        }
+
+        while (curClazz != null && curClazz != Any::class.java) {
+            val executable = if (methodName == CONSTRUCTOR_METHOD_NAME) {
+                Reflection.getDeclaredConstructors(curClazz).firstOrNull(predicate)
+            } else {
+                Reflection.getDeclaredMethods(curClazz).firstOrNull {
+                    it.name == methodName && predicate(it)
+                }
+            }
+            if (executable != null) {
+                addHookOnMethod(executable) { original, frame ->
+                    hookBeforeCommon(executable.name, original, frame, hook)
+                }
+                return
+            }
+            curClazz = curClazz.superclass
+        }
+        logD(ZygoteEntry.TAG) { "No matching executable for $clazz -> $methodName" }
+    }
+
     private fun hookBeforeCommon(
         methodName: String,
         original: MethodHandle,
