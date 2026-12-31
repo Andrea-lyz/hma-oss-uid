@@ -3,6 +3,7 @@ package org.frknkrc44.hma_oss.zygote.hook
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
 import android.provider.Settings
 import icu.nullptr.hidemyapplist.common.Constants
@@ -26,6 +27,7 @@ class ContentProviderHook : IFrameworkHook {
         const val KEY_VALUE = "value"
 
         const val SHARED_DATA_CALLER = "caller"
+        const val SHARED_DATA_CALLING_UID = "callingUid"
         const val SHARED_DATA_DATABASE = "database"
         const val SHARED_DATA_ORIG_PROJ = "origProj"
         const val SHARED_DATA_METHOD = "method"
@@ -43,11 +45,14 @@ class ContentProviderHook : IFrameworkHook {
             Constants.ENABLED_NOTIFICATION_ASSISTANT,
             "notified_non_accessibility_category_services",
             "accessibility_turn_off_skip_package",
+            "accessibility_qs_targets",
+            "accessibility_shortcut_target_service",
         )
 
         val defaultSecureQsTileKeys = setOf(
             "sysui_qs_tiles",
             "oplus_sysui_qs_tiles",
+            "qs_auto_tiles",
         )
 
         val defaultSecureMediaButtonKeys = setOf(
@@ -57,6 +62,7 @@ class ContentProviderHook : IFrameworkHook {
 
         val defaultSecureCommaKeys = setOf(
             "blocked_remind_pkg_name_record",
+            "debug_package",
             "frozen_dlg",
             "pregrant_packages",
             "no_frozen",
@@ -76,6 +82,7 @@ class ContentProviderHook : IFrameworkHook {
 
         val defaultSecureSemicolonKeys = setOf(
             "mcs_not_intercept_pkg",
+            "gallery_pin_list",
         )
 
         val defaultSecureSinglePkgKeys = setOf(
@@ -178,6 +185,7 @@ class ContentProviderHook : IFrameworkHook {
                     }
 
                     hookData.sharedData[SHARED_DATA_CALLER] = caller
+                    hookData.sharedData[SHARED_DATA_CALLING_UID] = Binder.getCallingUid()
                     hookData.sharedData[SHARED_DATA_DATABASE] = database
                     hookData.sharedData[SHARED_DATA_ORIG_PROJ] = if (isNoKeysSpecified) null else projection
 
@@ -198,7 +206,9 @@ class ContentProviderHook : IFrameworkHook {
                     val result = hookData.result as? Cursor ?: return@hookAfter
 
                     val caller = hookData.sharedData[SHARED_DATA_CALLER] as String
+                    val callingUid = hookData.sharedData[SHARED_DATA_CALLING_UID] as Int
                     val database = hookData.sharedData[SHARED_DATA_DATABASE] as String
+                    val hiddenSet = dataHolder.getFastUidPolicy(callingUid)?.hiddenPackages
                     val origProj = hookData.sharedData[SHARED_DATA_ORIG_PROJ] as? Array<String>
                         ?: Array(result.columnCount) { result.getColumnName(it) }
 
@@ -214,7 +224,7 @@ class ContentProviderHook : IFrameworkHook {
                         while (it.moveToNext()) {
                             val name = it.getString(nameIdx) ?: continue
                             val realVal = it.getString(valueIdx)
-                            val (replaced, spoofed) = resolveSetting(caller, database, name, realVal)
+                            val (replaced, spoofed) = resolveSetting(caller, database, name, realVal, hiddenSet)
                             val outValue = if (replaced) {
                                 logD(TAG) { "@spoofSettings SK_QUERY $name in $database replaced for $caller" }
                                 filteredEntryCount++
@@ -277,21 +287,20 @@ class ContentProviderHook : IFrameworkHook {
                         return@hookBefore hookData.doSkipAfter()
                     }
 
-                    if (!service.isAnySettingsReplacementsEnabled(caller)) {
-                        val allowedKeys = defaultSanitizedKeysByDb[database]
-                            ?: return@hookBefore hookData.doSkipAfter()
-                        if (method.startsWith("GET_") && name !in allowedKeys) {
-                            return@hookBefore hookData.doSkipAfter()
-                        }
+                    if (database !in validDBs) {
+                        return@hookBefore hookData.doSkipAfter()
                     }
 
                     hookData.sharedData[SHARED_DATA_CALLER] = caller
+                    hookData.sharedData[SHARED_DATA_CALLING_UID] = Binder.getCallingUid()
                     hookData.sharedData[SHARED_DATA_METHOD] = method
                     hookData.sharedData[SHARED_DATA_DATABASE] = database
                     hookData.sharedData[KEY_NAME] = name
                 },
                 hookAfter = hookAfter@{ _, _, hookData ->
                     val caller = hookData.sharedData[SHARED_DATA_CALLER] as String
+                    val callingUid = hookData.sharedData[SHARED_DATA_CALLING_UID] as Int
+                    val hiddenSet = dataHolder.getFastUidPolicy(callingUid)?.hiddenPackages
                     val method = hookData.sharedData[SHARED_DATA_METHOD] as String
                     val database = hookData.sharedData[SHARED_DATA_DATABASE] as String
                     val name = hookData.sharedData[KEY_NAME] as? String
@@ -303,7 +312,7 @@ class ContentProviderHook : IFrameworkHook {
                             val returnVal = hookData.result as? Bundle
                             val realValue = returnVal?.getString(Settings.NameValueTable.VALUE)
                             if (name != null && realValue != null) {
-                                val (replaced, spoofed) = resolveSetting(caller, database, name, realValue)
+                                val (replaced, spoofed) = resolveSetting(caller, database, name, realValue, hiddenSet)
                                 if (replaced) {
                                     logD(TAG) { "@spoofSettings CALL $name in $database replaced for $caller" }
                                     Bundle(returnVal).apply {
@@ -330,7 +339,7 @@ class ContentProviderHook : IFrameworkHook {
 
                                 val key = line.substring(0, sep)
                                 val realVal = line.substring(sep + 1)
-                                val (replaced, spoofed) = resolveSetting(caller, database, key, realVal)
+                                val (replaced, spoofed) = resolveSetting(caller, database, key, realVal, hiddenSet)
                                 if (replaced) {
                                     filteredEntryCount++
                                     if (spoofed != null) out.add("$key=$spoofed")
@@ -360,6 +369,7 @@ class ContentProviderHook : IFrameworkHook {
         database: String,
         name: String,
         realValue: String?,
+        hiddenPackages: Set<String>?,
     ): Pair<Boolean, String?> {
         val dbName = getOverriddenDatabaseName(database, name)
         val repl = service.getSpoofedSetting(caller, name, dbName)
@@ -441,14 +451,14 @@ class ContentProviderHook : IFrameworkHook {
                     val res = SettingsFilterUtils.filterSinglePackage(realValue, hidePred)
                     if (res.changed) true to res.value else false to null
                 }
-                else -> false to null
+                else -> resolveGenericSetting(name, realValue, hiddenPackages)
             }
             Constants.SETTINGS_GLOBAL -> when (name) {
                 in defaultGlobalCommaKeys -> {
                     val res = SettingsFilterUtils.filterDelimitedPackages(realValue, ',', hidePred)
                     if (res.changed) true to res.value else false to null
                 }
-                else -> false to null
+                else -> resolveGenericSetting(name, realValue, hiddenPackages)
             }
             Constants.SETTINGS_SYSTEM -> when (name) {
                 in defaultSystemSemicolonKeys -> {
@@ -463,10 +473,23 @@ class ContentProviderHook : IFrameworkHook {
                     val res = SettingsFilterUtils.filterSinglePackage(realValue, hidePred)
                     if (res.changed) true to res.value else false to null
                 }
-                else -> false to null
+                else -> resolveGenericSetting(name, realValue, hiddenPackages)
             }
-            else -> false to null
+            else -> resolveGenericSetting(name, realValue, hiddenPackages)
         }
+    }
+
+    private fun resolveGenericSetting(
+        name: String,
+        realValue: String?,
+        hiddenPackages: Set<String>?,
+    ): Pair<Boolean, String?> {
+        if (hiddenPackages.isNullOrEmpty()) return false to null
+        if (SettingsFilterUtils.keyMatchesHiddenPackage(name, hiddenPackages)) {
+            return true to null
+        }
+        val res = SettingsFilterUtils.sanitizeGenericValue(realValue, hiddenPackages)
+        return if (res.changed) true to res.value else false to null
     }
 
     private fun resolveColumnValue(cursor: Cursor, col: String): Any? {
