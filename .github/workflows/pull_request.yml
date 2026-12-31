@@ -28,11 +28,33 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - name: Select NDK
+        run: |
+          set -euo pipefail
+          NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/27.* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            echo "::error::Android NDK 27 is not installed on the runner"
+            exit 1
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
       - name: Prepare env
         run: |
+          set -euo pipefail
           touch local.properties
           mkdir -p ~/.config/.android
+          rm -rf ~/.android
           ln -s ~/.config/.android ~/.android
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          BASE_VERSION="$(sed -n 's/^versionName=//p' version.properties | head -n 1)"
+          MODULE_VERSION="v${BASE_VERSION}-${SHORT_SHA}"
+          {
+            echo "HMA_BUILD_SUFFIX=${SHORT_SHA}"
+            echo "MODULE_VERSION=${MODULE_VERSION}"
+            echo "ZIP_NAME=HMA-OSS-UID-${MODULE_VERSION}-pr.zip"
+          } >> "$GITHUB_ENV"
 
       - name: Cache gradle
         uses: actions/cache@v6
@@ -41,33 +63,45 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             ~/.config/.android/debug.keystore
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle') }}
-          restore-keys: ${{ runner.os }}-gradle-
-
-      - name: Gradle prebuild
-        run: |
-          echo 'org.gradle.jvmargs=-Xmx2048m' >> gradle.properties
-          ./gradlew prebuild
+          key: ${{ runner.os }}-gradle-pr-uid-${{ hashFiles('**/*.gradle*', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-pr-uid-
 
       - name: Create debug keystore
         run: |
-          if [ ! -f ~/.config/.android/debug.keystore ]
-          then
+          set -euo pipefail
+          if [ ! -f ~/.config/.android/debug.keystore ]; then
             keytool -genkey -v -keystore ~/.config/.android/debug.keystore -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
+          mkdir -p release-input
+          keytool -exportcert -keystore ~/.config/.android/debug.keystore -alias androiddebugkey -storepass android -file release-input/manager-cert.der
 
-      - name: Build debug
-        id: buildDebug
+      - name: Build and package HMA-OSS UID module
         run: |
-          ./gradlew :app:assembleDebug
-          ./gradlew :zygote:assembleDebug
-          echo "debugZIPName=$(ls zygote/build/outputs/magisk/debug/*.zip | awk -F '(/|.zip)' '{print $6}')" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          echo 'org.gradle.jvmargs=-Xmx2048m' >> gradle.properties
+          python3 build_uid_native.py
+          ./gradlew :zygote:assembleRelease --no-daemon --stacktrace
+          python3 package_uid_payload.py
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          python3 publication/manager-migration/build_helper.py
+          MANAGER="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n 1)"
+          BACKEND="$(find zygote/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -n 1)"
+          test -n "$MANAGER"
+          test -n "$BACKEND"
+          python3 publication/package_module.py \
+            --manager "$MANAGER" \
+            --backend "$BACKEND" \
+            --native uid-native/build/arm64-v8a.so \
+            --helper publication/manager-migration/dex/classes.dex \
+            --certificate release-input/manager-cert.der \
+            --output "publication-output/${ZIP_NAME}"
+          unzip -l "publication-output/${ZIP_NAME}"
 
-      - name: Upload debug ZIP
+      - name: Upload HMA-OSS UID PR module ZIP
         if: success()
         uses: actions/upload-artifact@v7
         with:
           archive: false
-          name: ${{ steps.buildDebug.outputs.debugZIPName }}
+          name: HMA-OSS-UID-${{ env.MODULE_VERSION }}-pr
           path: |
-            zygote/build/outputs/magisk/debug/*.zip
+            publication-output/${{ env.ZIP_NAME }}

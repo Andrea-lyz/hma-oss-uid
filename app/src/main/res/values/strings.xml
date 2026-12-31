@@ -22,6 +22,13 @@
     <string name="uid_filter_fail_publisher_pending">Cannot enable UID filtering: rules are still being published, please try again shortly</string>
     <string name="uid_filter_fail_publisher_error">Cannot enable UID filtering: rule publishing failed (%1$s)</string>
     <string name="uid_filter_waiting_backend">⏳ System service is still initializing, waiting…</string>
+    <string name="uid_filter_tosya_active_hint">Handled by Tosya kernel module (userspace seccomp yielded)</string>
+    <string name="uid_filter_mode_title">UID filter engine mode</string>
+    <string name="uid_filter_mode_override_title">UID filter engine (per-app)</string>
+    <string name="uid_filter_mode_inherit">Follow global setting</string>
+    <string name="uid_filter_mode_auto">Auto (yield to Tosya; otherwise static cBPF)</string>
+    <string name="uid_filter_mode_static">Static cBPF (low footprint, zero vol_ctx)</string>
+    <string name="uid_filter_mode_notify">Compatible USER_NOTIF (nested listener support)</string>
 
     <string name="title_home">Home</string>
     <string name="title_logs">Logs</string>

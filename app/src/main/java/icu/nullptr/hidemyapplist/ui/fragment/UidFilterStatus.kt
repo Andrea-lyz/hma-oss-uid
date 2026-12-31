@@ -2,6 +2,8 @@ package icu.nullptr.hidemyapplist.ui.fragment
 
 internal object UidFilterStatus {
     fun summary(status: String): String = when {
+        status == "TOSYA_ACTIVE" -> "✅ 已由 Tosya 内核接管（用户态 seccomp 已自动让位）"
+        status == "OFF_TOSYA" -> "✅ 用户态已关闭 · 由 Tosya 内核接管"
         status.startsWith("READY ") -> {
             val count = status.removePrefix("READY ").trim().toIntOrNull()
             if (count != null && count >= 0) "✅ 已为 ${count} 个应用配置 UID 过滤" else "⚠️ 状态读取失败"

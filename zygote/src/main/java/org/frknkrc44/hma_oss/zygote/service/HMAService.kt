@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.IPackageManager
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.FileObserver
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.SystemProperties
 import android.provider.Settings
 import icu.nullptr.hidemyapplist.common.AppPresets
 import icu.nullptr.hidemyapplist.common.Constants
@@ -37,8 +39,10 @@ import org.frknkrc44.hma_oss.zygote.hook.AccessibilityHook
 import org.frknkrc44.hma_oss.zygote.hook.AccountManagerHook
 import org.frknkrc44.hma_oss.zygote.hook.ActivityHook
 import org.frknkrc44.hma_oss.zygote.hook.AppDataIsolationHook
+import org.frknkrc44.hma_oss.zygote.hook.AppOpsHook
 import org.frknkrc44.hma_oss.zygote.hook.BroadcastHook
 import org.frknkrc44.hma_oss.zygote.hook.ContentProviderHook
+import org.frknkrc44.hma_oss.zygote.hook.DeviceIdleHook
 import org.frknkrc44.hma_oss.zygote.hook.DpmHook
 import org.frknkrc44.hma_oss.zygote.hook.IFrameworkHook
 import org.frknkrc44.hma_oss.zygote.hook.ImmHook
@@ -46,6 +50,8 @@ import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget29
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget30
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget33
 import org.frknkrc44.hma_oss.zygote.hook.InstallerHookTarget34
+import org.frknkrc44.hma_oss.zygote.hook.LauncherAppsHook
+import org.frknkrc44.hma_oss.zygote.hook.OplusHook
 import org.frknkrc44.hma_oss.zygote.hook.PermissionManagerHook
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookPMN
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget29
@@ -55,6 +61,7 @@ import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget33
 import org.frknkrc44.hma_oss.zygote.hook.PmsHookTarget34
 import org.frknkrc44.hma_oss.zygote.hook.PmsPackageEventsHook
 import org.frknkrc44.hma_oss.zygote.hook.SyncManagerHook
+import org.frknkrc44.hma_oss.zygote.hook.SystemVisibilityHook
 import org.frknkrc44.hma_oss.zygote.hook.UsageStatsHook
 import org.frknkrc44.hma_oss.zygote.hook.ZygoteHook
 import org.frknkrc44.hma_oss.zygote.util.ActivityManagerUtils
@@ -76,6 +83,11 @@ import java.io.IOException
 import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.Path
 import kotlin.random.Random
@@ -110,6 +122,13 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
     private var writtenByManager = false
 
     private val uidPublisher by lazy { UidPolicyPublisher(this, File(dataDir, "uid_scope")) }
+    private val backgroundExecutor: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { job ->
+            Thread(job, "HMA-Background").apply { isDaemon = true }
+        }
+    private val filterCountDirty = AtomicBoolean(false)
+    private val filterCountFlushScheduled = AtomicBoolean(false)
+    private val fastUidRebuildVersion = AtomicLong(0L)
 
     private val presetCacheLock = Any()
     private val configLock = Any()
@@ -175,7 +194,10 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
             appUid = findAndVerifyAppSignature(pms)
         }
-        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) uidPublisher.schedule()
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) {
+            uidPublisher.schedule()
+            scheduleFastUidIndexRebuild(invalidateFirst = false)
+        }
     }
 
     private fun searchDataDir() = try {
@@ -279,7 +301,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
             logE(TAG, it) { "Failed to parse filter count" }
             return
         }
-        dataHolder.filterHolder = loading
+        dataHolder.loadFilterHolder(loading)
         logI(TAG) { "Filter counts loaded" }
     }
 
@@ -349,6 +371,11 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         frameworkHooks.add(ZygoteHook())
         frameworkHooks.add(UsageStatsHook())
         frameworkHooks.add(DpmHook())
+        frameworkHooks.add(LauncherAppsHook())
+        frameworkHooks.add(OplusHook())
+        frameworkHooks.add(AppOpsHook())
+        frameworkHooks.add(DeviceIdleHook())
+        frameworkHooks.add(SystemVisibilityHook())
         frameworkHooks.add(PmsHookPMN())
         frameworkHooks.add(AccountManagerHook())
 
@@ -429,6 +456,10 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
             else -> null
         }?.handleSettings(caller, replacement)
     }
+
+    fun getVisibleFallbackInputMethodId(caller: String): String? =
+        frameworkHooks.filterIsInstance<ImmHook>().firstOrNull()
+            ?.getVisibleFallbackInputMethodId(caller)
 
     fun getSpoofedSetting(caller: String?, name: String?, database: String): ReplacementItem? {
         if (caller == null || name == null) return null
@@ -656,12 +687,13 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
 
             // clear uid cache
             dataHolder.clearUidCache()
+            dataHolder.invalidateFastUidIndex()
 
             config.set(newConfig)
             if (!newConfig.uidFilterEnabled || newConfig.uidFilterRevision != 3) uidPublisher.disableImmediately()
-
-            // remove filter counts for apps if they are not in config
+            // remove filter counts for apps if they are not in config before rebuilding fast index
             dataHolder.removeFilterCountsNotIn(newConfig.scope.keys)
+            scheduleFastUidIndexRebuild(invalidateFirst = false)
 
             logD(TAG) { "Config synced" }
         } catch (cause: Throwable) {
@@ -669,21 +701,172 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
     }
 
+    private fun markFilterCountDirty() {
+        filterCountDirty.set(true)
+        if (filterCountFlushScheduled.compareAndSet(false, true)) {
+            runCatching {
+                backgroundExecutor.schedule({
+                    filterCountFlushScheduled.set(false)
+                    if (filterCountDirty.getAndSet(false)) {
+                        writeFilterCountNow()
+                    }
+                }, 5000L, TimeUnit.MILLISECONDS)
+            }.onFailure {
+                filterCountFlushScheduled.set(false)
+            }
+        }
+    }
+
     private fun writeFilterCount(force: Boolean = false) {
         if (!ensureManagerWorkModeOK()) return
 
-        if (!force && dataHolder.totalFilterCount % 100 != 0) {
+        if (!force) {
+            markFilterCountDirty()
             return
         }
+
+        filterCountDirty.set(false)
+        writeFilterCountNow()
+    }
+
+    private fun writeFilterCountNow() {
+        if (!ensureManagerWorkModeOK()) return
 
         synchronized(configLock) {
             try {
                 ensureFileIsRW(filterCountFile, true)
-                filterCountFile.writeText(detailedFilterStats)
+                val tmp = File("${filterCountFile.path}.tmp")
+                tmp.writeText(detailedFilterStats)
+                if (!tmp.renameTo(filterCountFile)) {
+                    filterCountFile.writeText(detailedFilterStats)
+                    tmp.delete()
+                }
                 logD(TAG) { "Filter count synced" }
             } catch (cause: Throwable) {
                 logE(TAG, cause) { "An error occurred while writing filter count" }
             }
+        }
+    }
+
+    private fun scheduleFastUidIndexRebuild(
+        invalidateFirst: Boolean = true,
+        delayMs: Long = 0L,
+    ) {
+        if (invalidateFirst) {
+            dataHolder.invalidateFastUidIndex()
+        }
+        val version = fastUidRebuildVersion.incrementAndGet()
+        runCatching {
+            backgroundExecutor.schedule(
+                { rebuildFastUidIndex(version) },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }.onFailure {
+            logW(TAG, it) { "Failed to schedule fast UID index rebuild" }
+        }
+    }
+
+    private fun rebuildFastUidIndex(version: Long) {
+        if (version != fastUidRebuildVersion.get()) return
+        if (managerWorkMode != Constants.MANAGER_WORK_MODE_OK) return
+        if (!SystemProperties.getBoolean("sys.boot_completed", false)) {
+            scheduleFastUidIndexRebuild(invalidateFirst = false, delayMs = 1000L)
+            return
+        }
+
+        val startedAt = System.nanoTime()
+        try {
+            val cfg = getConfig()
+            if (cfg.scope.isEmpty()) {
+                if (version == fastUidRebuildVersion.get()) {
+                    dataHolder.fastUidIndex = FastUidHideIndex.EMPTY
+                }
+                return
+            }
+
+            val apps = ArrayList<FastUidHideIndex.AppRecord>()
+            var extraRecords = 0
+            binderLocalScope {
+                val userIds = UserManagerUtils.userIds
+                val seenPackages = HashSet<String>()
+                val seenAppIds = BooleanArray(FastUidHideIndex.APP_ID_RANGE)
+                var maxAppId = FastUidHideIndex.FIRST_APP_ID
+
+                fun recordApp(uid: Int, pkg: String, isExtra: Boolean) {
+                    if (uid < 0 || pkg.isEmpty()) return
+                    apps.add(FastUidHideIndex.AppRecord(uid, pkg))
+                    seenPackages.add(pkg)
+                    val appId = uid % 100000
+                    if (appId in FastUidHideIndex.FIRST_APP_ID..FastUidHideIndex.LAST_APP_ID) {
+                        seenAppIds[appId - FastUidHideIndex.FIRST_APP_ID] = true
+                        if (appId > maxAppId) maxAppId = appId
+                    }
+                    if (isExtra) extraRecords++
+                }
+
+                for (user in userIds) {
+                    val list = pms.getInstalledApplicationsCompat(
+                        PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong(),
+                        user,
+                    )
+                    for (app in list) {
+                        recordApp(app.uid, app.packageName, isExtra = false)
+                    }
+                }
+
+                // Supplement OEM-filtered packages omitted by getInstalledApplications (e.g. ColorOS regservice).
+                val allPackages = runCatching { pms.allPackages }.getOrNull().orEmpty()
+                for (pkg in allPackages) {
+                    if (pkg.isEmpty() || pkg in seenPackages) continue
+                    for (user in userIds) {
+                        val uid = runCatching {
+                            pms.getPackageInfoCompat(
+                                pkg,
+                                PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong(),
+                                user,
+                            )?.applicationInfo?.uid
+                        }.getOrNull()
+                        if (uid != null && uid >= 0) {
+                            recordApp(uid, pkg, isExtra = true)
+                        }
+                    }
+                }
+
+                // Gap scan catches any remaining appId omitted by both getInstalledApplications and allPackages.
+                val upperAppId = minOf(FastUidHideIndex.LAST_APP_ID, maxAppId + 256)
+                for (appId in FastUidHideIndex.FIRST_APP_ID..upperAppId) {
+                    if (seenAppIds[appId - FastUidHideIndex.FIRST_APP_ID]) continue
+                    for (user in userIds) {
+                        val uid = user * 100000 + appId
+                        val pkgs = runCatching { pms.getPackagesForUid(uid) }.getOrNull()
+                        if (!pkgs.isNullOrEmpty()) {
+                            for (pkg in pkgs) {
+                                if (!pkg.isNullOrEmpty()) {
+                                    recordApp(uid, pkg, isExtra = true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val built = FastUidHideIndex.build(
+                apps = apps,
+                scopedPackages = cfg.scope.keys,
+                shouldHide = ::shouldHide,
+                pmCounterFor = dataHolder::getOrCreatePmCounter,
+                totalCounter = dataHolder.totalFilterCountAtomic,
+                onDirty = ::markFilterCountDirty,
+            )
+            if (version == fastUidRebuildVersion.get()) {
+                dataHolder.fastUidIndex = built
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                val extraSuffix = if (extraRecords > 0) " (+$extraRecords extra)" else ""
+                logI(TAG) { "Fast UID index built: ${built.callerCount} caller UIDs$extraSuffix in ${elapsedMs}ms" }
+            }
+        } catch (cause: Throwable) {
+            logW(TAG, cause) { "Failed to rebuild fast UID index, falling back to AppsFilter hook" }
         }
     }
 
@@ -781,6 +964,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
         // Installed packages changed; UID rules must be recomputed even if config is identical.
         uidPublisher.schedule(force = true)
+        scheduleFastUidIndexRebuild(invalidateFirst = true)
     }
 
     override fun getPackagesForPreset(presetName: String) =
@@ -849,6 +1033,7 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
 
         writePresetCache()
+        scheduleFastUidIndexRebuild(invalidateFirst = true)
     }
 
     fun writePresetCache() = synchronized(presetCacheLock) {
@@ -985,14 +1170,23 @@ class HMAService(val pms: IPackageManager, val pmn: Any?) : IHMAService.Stub() {
         }
 
         logI(TAG) { "Config loaded" }
-        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) uidPublisher.schedule()
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK) {
+            uidPublisher.schedule()
+            scheduleFastUidIndexRebuild(invalidateFirst = true)
+        }
     }
 
     override fun getUserProfiles() = binderLocalScope { UserManagerUtils.userIds }
 
-    override fun getUidFilterStatus() = uidPublisher.status
+    override fun getUidFilterStatus() = uidPublisher.effectiveStatus()
 
     override fun restartUidFilterTargets(): Int = uidPublisher.restartTargets()
+
+    fun updateIsolatedProcessMapping(isolatedUid: Int, ownerPackage: String?) {
+        if (managerWorkMode == Constants.MANAGER_WORK_MODE_OK && this::dataDir.isInitialized) {
+            uidPublisher.updateIsolatedProcessMapping(isolatedUid, ownerPackage)
+        }
+    }
 
     fun isUidFilterEligiblePackage(packageName: String): Boolean =
         managerWorkMode == Constants.MANAGER_WORK_MODE_OK &&

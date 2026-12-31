@@ -221,6 +221,7 @@ class AppSettingsV2Fragment : Fragment(R.layout.fragment_settings) {
         override fun getString(key: String, defValue: String?): String {
             return when (key) {
                 "useWhiteList" -> if (pack.config.useWhitelist) "1" else "0"
+                "uidFilterModeOverride" -> Constants.normalizeUidFilterModeOverride(pack.config.uidFilterModeOverride) ?: "inherit"
                 else -> throw IllegalArgumentException("Invalid key: $key")
             }
         }
@@ -228,6 +229,9 @@ class AppSettingsV2Fragment : Fragment(R.layout.fragment_settings) {
         override fun putString(key: String, value: String?) {
             when (key) {
                 "useWhiteList" -> pack.config.useWhitelist = value == "1"
+                "uidFilterModeOverride" -> pack.config.uidFilterModeOverride =
+                    if (value == null || value == "inherit") null
+                    else Constants.normalizeUidFilterModeOverride(value)
                 else -> throw IllegalArgumentException("Invalid key: $key")
             }
         }
@@ -262,6 +266,7 @@ class AppSettingsV2Fragment : Fragment(R.layout.fragment_settings) {
         }
 
         private fun formatUidFailureReason(reason: String): String = when {
+            reason == "TOSYA_ACTIVE" -> getString(R.string.uid_filter_tosya_active_hint)
             reason == "SYSTEM_APP" -> getString(R.string.uid_filter_fail_system_app)
             reason == "SHARED_UID_SYSTEM" -> getString(R.string.uid_filter_fail_shared_system)
             reason == "EXCLUDED_APP" -> getString(R.string.uid_filter_fail_excluded)
@@ -291,7 +296,8 @@ class AppSettingsV2Fragment : Fragment(R.layout.fragment_settings) {
                     if (!pack.enabled || !ConfigManager.uidFilterEnabled) {
                         false
                     } else {
-                        ServiceClient.diagnoseUidFilterForPackage(pack.app) == "ACTIVE"
+                        val reason = ServiceClient.diagnoseUidFilterForPackage(pack.app)
+                        reason == "ACTIVE" || reason == "TOSYA_ACTIVE"
                     }
                 }
                 if (!uidFilterBusy) {
@@ -418,10 +424,13 @@ class AppSettingsV2Fragment : Fragment(R.layout.fragment_settings) {
                                             }
                                         }
                                     }
-                                    val active = reason == "ACTIVE"
+                                    val active = reason == "ACTIVE" || reason == "TOSYA_ACTIVE"
                                     singleUidEffectiveActive = active
                                     if (active) {
                                         uidFilterPref.isChecked = true
+                                        if (reason == "TOSYA_ACTIVE") {
+                                            showUidPopup(getString(R.string.uid_filter_tosya_active_hint))
+                                        }
                                     } else {
                                         pack.config.uidFilterForApp = false
                                         uidFilterPref.isChecked = false

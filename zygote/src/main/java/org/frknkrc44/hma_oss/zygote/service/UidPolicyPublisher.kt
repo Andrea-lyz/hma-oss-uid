@@ -1,33 +1,38 @@
 package org.frknkrc44.hma_oss.zygote.service
 
-import android.content.pm.ApplicationInfo
 import android.os.Process
 import android.os.SystemProperties
 import android.system.Os
-import org.frknkrc44.hma_oss.zygote.util.ServiceUtils.binderLocalScope
 import icu.nullptr.hidemyapplist.common.Constants
+import icu.nullptr.hidemyapplist.common.JsonConfig
 import icu.nullptr.hidemyapplist.common.Utils.getInstalledApplicationsCompat
 import icu.nullptr.hidemyapplist.common.Utils.isSystemApp
-import icu.nullptr.hidemyapplist.common.JsonConfig
 import org.frknkrc44.hma_oss.common.BuildConfig
+import org.frknkrc44.hma_oss.zygote.util.ActivityManagerUtils
 import org.frknkrc44.hma_oss.zygote.util.Logcat.logE
 import org.frknkrc44.hma_oss.zygote.util.Logcat.logI
+import org.frknkrc44.hma_oss.zygote.util.ServiceUtils.binderLocalScope
+import org.frknkrc44.hma_oss.zygote.util.TosyaDetector
 import org.frknkrc44.hma_oss.zygote.util.UserManagerUtils
-import org.frknkrc44.hma_oss.zygote.util.ActivityManagerUtils
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-/** Publishes bounded, per-caller snapshots. No UID syscall runs in system_server. */
+/**
+ * Publishes bounded, per-caller UID and MediaProvider FUSE snapshots.
+ * No UID syscall runs in system_server.
+ */
 class UidPolicyPublisher(
     private val service: HMAService,
     private val root: File,
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { job ->
         Thread(job, "HMA-UidRules").apply { isDaemon = true }
     },
+    private val mediaRoot: File = File(root.parentFile ?: root, "media_scope"),
 ) {
     private val schedulingLock = Any()
     private val completionLock = Object()
@@ -36,12 +41,17 @@ class UidPolicyPublisher(
     private var scheduled: ScheduledFuture<*>? = null
     private val retryDelaysMs = longArrayOf(1000, 3000, 10000)
     private val publicationLock = Any()
+
     @Volatile var status = "PENDING"
         private set
     @Volatile private var eligiblePackages: Set<String> = emptySet()
     @Volatile private var diagnosticsByPackage: Map<String, String> = emptyMap()
+    @Volatile private var ownerUidByUserAndPkg: Map<Pair<Int, String>, Int> = emptyMap()
+    @Volatile private var cachedBootId: String? = null
+
     val eligiblePackageSet: Set<String> get() = eligiblePackages
     fun getEligiblePackages(): Array<String> = eligiblePackages.toTypedArray()
+
     /**
      * Packages (and their users) covered by the last published rules. It is intentionally kept
      * after disabling or a failed publication so running filtered processes can still be
@@ -49,10 +59,28 @@ class UidPolicyPublisher(
      */
     @Volatile private var affected: Set<Pair<String, Int>> = emptySet()
     @Volatile private var activeGeneration: String? = null
+    @Volatile private var activeMediaGeneration: String? = null
     @Volatile private var publishedSignature: String? = null
     private var forceNext = false
-    private val excluded = setOf(BuildConfig.APP_PACKAGE_NAME, "com.sukisu.ultra",
-        "me.weishu.kernelsu", "me.bmax.apatch", "com.topjohnwu.magisk")
+    private val excluded = setOf(
+        BuildConfig.APP_PACKAGE_NAME,
+        "com.sukisu.ultra",
+        "me.weishu.kernelsu",
+        "me.bmax.apatch",
+        "com.topjohnwu.magisk",
+    )
+
+    fun effectiveStatus(): String {
+        val current = status
+        val tosyaLoaded = TosyaDetector.isLoaded()
+        if (!tosyaLoaded) return current
+        val mode = Constants.normalizeUidFilterMode(service.getConfig().uidFilterMode)
+        return when {
+            current == "OFF" -> "OFF_TOSYA"
+            current.startsWith("READY ") && mode == Constants.UID_FILTER_MODE_AUTO -> "TOSYA_ACTIVE"
+            else -> current
+        }
+    }
 
     private fun markVersionFinished(version: Long) {
         val isLatest = synchronized(schedulingLock) { version == requestVersion }
@@ -76,7 +104,10 @@ class UidPolicyPublisher(
             if (version == requestVersion) {
                 status = nextStatus
                 scheduled = executor.schedule(
-                    Runnable { publishWhenReady(version, failures) }, delayMs, TimeUnit.MILLISECONDS)
+                    Runnable { publishWhenReady(version, failures) },
+                    delayMs,
+                    TimeUnit.MILLISECONDS,
+                )
             }
         }
 
@@ -92,19 +123,38 @@ class UidPolicyPublisher(
         }
         val config = service.getConfig()
         val enabled = config.uidFilterEnabled && config.uidFilterRevision == 3
-        val signature = if (enabled) inputSignature(config) else null
+        val signature = inputSignature(config)
         val forced = synchronized(schedulingLock) {
             val value = forceNext
             forceNext = false
             value
         }
-        if (!forced && signature != null && signature == publishedSignature && status.startsWith("READY ")) {
-            // UID-related configuration did not change; keep the already published rules.
-            logI(TAG) { "UID rules unchanged, skip republishing" }
+        if (!forced && signature == publishedSignature &&
+            ((enabled && status.startsWith("READY ")) || (!enabled && status == "OFF"))) {
+            // Configuration did not change; keep the already published rules.
+            logI(TAG) { "UID/Media rules unchanged, skip republishing" }
             markVersionFinished(version)
             return
         }
-        if (enabled && !SystemProperties.getBoolean("sys.boot_completed", false)) {
+        val bootCompleted = SystemProperties.getBoolean("sys.boot_completed", false)
+        if (!bootCompleted) {
+            if (!enabled) {
+                // Keep UID filter immediately OFF without querying PMS during early boot.
+                disableUidOnly(version, clearMedia = config.scope.isEmpty())
+                if (config.scope.isNotEmpty()) {
+                    // Defer MediaProvider FUSE snapshot until boot completes without altering UID status.
+                    synchronized(schedulingLock) {
+                        if (version == requestVersion) {
+                            scheduled = executor.schedule(
+                                Runnable { publishWhenReady(version, failures) },
+                                1000,
+                                TimeUnit.MILLISECONDS,
+                            )
+                        }
+                    }
+                }
+                return
+            }
             // Settings/WebView providers are not available during early system_server startup.
             // Wait on our own worker; never delay a system boot thread or publish a partial list.
             defer(version, failures, 1000, "WAITING_BOOT")
@@ -113,24 +163,74 @@ class UidPolicyPublisher(
         }
         val ok = publish(version)
         if (!ok && failures < retryDelaysMs.size) {
-            defer(version, failures + 1, retryDelaysMs[failures],
-                "RETRYING ${failures + 1}/${retryDelaysMs.size}: $status")
+            defer(
+                version,
+                failures + 1,
+                retryDelaysMs[failures],
+                "RETRYING ${failures + 1}/${retryDelaysMs.size}: $status",
+            )
         }
         markVersionFinished(version)
     }
 
-    fun disableImmediately(version: Long? = null) = synchronized(publicationLock) {
+    private fun disableUidOnly(version: Long? = null, clearMedia: Boolean = false) = synchronized(publicationLock) {
         root.mkdirs()
         atomicWrite(File(root, "active"), "OFF\n")
         eligiblePackages = emptySet()
         diagnosticsByPackage = emptyMap()
+        ownerUidByUserAndPkg = emptyMap()
+        clearIsolatedDir()
         // Keep 'affected' so processes started with the previous rules can still be restarted.
         status = "OFF"
-        publishedSignature = null
         activeGeneration = null
+        if (clearMedia) {
+            mediaRoot.mkdirs()
+            atomicWrite(File(mediaRoot, "active"), "OFF\n")
+            activeMediaGeneration = null
+            pruneGenerations(mediaRoot, mediaGenerationPattern, emptySet())
+            publishedSignature = null
+        }
         synchronized(schedulingLock) { forceNext = false }
-        pruneGenerations(emptySet())
+        pruneGenerations(root, generationPattern, emptySet())
         if (version != null) markVersionFinished(version)
+    }
+
+    fun disableImmediately(version: Long? = null) = synchronized(publicationLock) {
+        disableUidOnly(version, clearMedia = false)
+        publishedSignature = null
+    }
+
+    /**
+     * Records or clears an ephemeral isolated-process UID mapping right before Zygote forks it.
+     * Ensures recycled isolated UIDs (99000..99999) never inherit a previous app's hidden targets.
+     */
+    fun updateIsolatedProcessMapping(isolatedUid: Int, ownerPackage: String?) {
+        val appId = isolatedUid % 100000
+        if (appId !in 90000..99999) return
+        val userId = isolatedUid / 100000
+        val gen = activeGeneration
+        val bootId = cachedBootId
+        val ownerUid = if (ownerPackage != null) ownerUidByUserAndPkg[userId to ownerPackage] else null
+        runCatching {
+            val isolatedDir = File(root, "isolated")
+            val target = File(isolatedDir, isolatedUid.toString())
+            if (gen == null || bootId == null || ownerUid == null) {
+                if (target.exists()) target.delete()
+                return
+            }
+            if (!isolatedDir.exists()) {
+                isolatedDir.mkdirs()
+                Os.chmod(isolatedDir.path, 0x1ed)
+            }
+            atomicWrite(target, "$bootId $gen $ownerUid\n")
+        }
+    }
+
+    private fun clearIsolatedDir() {
+        runCatching {
+            val isolatedDir = File(root, "isolated")
+            isolatedDir.listFiles()?.forEach { it.delete() }
+        }
     }
 
     fun restartTargets(): Int {
@@ -164,14 +264,22 @@ class UidPolicyPublisher(
         val targetVersion = synchronized(schedulingLock) { requestVersion }
         val snapshot = service.getConfig()
         val currentStatus = status
-        if (!snapshot.uidFilterEnabled || snapshot.uidFilterRevision != 3) return "GLOBAL_DISABLED"
+        if (packageName !in snapshot.scope) return "HIDE_DISABLED"
+        val tosyaLoaded = TosyaDetector.isLoaded()
+        if (!snapshot.uidFilterEnabled || snapshot.uidFilterRevision != 3) {
+            return if (tosyaLoaded) "TOSYA_ACTIVE" else "GLOBAL_DISABLED"
+        }
         if (currentStatus == "WAITING_BOOT") return "WAITING_BOOT"
         if (currentStatus.startsWith("ERROR")) {
             return "PUBLISHER_ERROR:" + currentStatus.removePrefix("ERROR ").trim()
         }
-        if (packageName !in snapshot.scope) return "HIDE_DISABLED"
-        if (packageName in eligiblePackages) return "ACTIVE"
-        if (snapshot.scope[packageName]?.uidFilterForApp != true) return "APP_DISABLED"
+        val appMode = resolveEffectiveMode(snapshot, snapshot.scope[packageName])
+        if (packageName in eligiblePackages) {
+            return if (tosyaLoaded && appMode == Constants.UID_FILTER_MODE_AUTO) "TOSYA_ACTIVE" else "ACTIVE"
+        }
+        if (snapshot.scope[packageName]?.uidFilterForApp != true) {
+            return if (tosyaLoaded) "TOSYA_ACTIVE" else "APP_DISABLED"
+        }
         diagnosticsByPackage[packageName]?.let { return it }
         if (packageName in excluded) return "EXCLUDED_APP"
         return if (synchronized(completionLock) { completedVersion < targetVersion }) {
@@ -179,6 +287,30 @@ class UidPolicyPublisher(
         } else {
             "INVALID_UID"
         }
+    }
+
+    private fun resolveEffectiveMode(config: JsonConfig, appConfig: JsonConfig.AppConfig?): String {
+        val override = Constants.normalizeUidFilterModeOverride(appConfig?.uidFilterModeOverride)
+        return override ?: Constants.normalizeUidFilterMode(config.uidFilterMode)
+    }
+
+    private fun resolveGroupMode(config: JsonConfig, packages: List<String>): String {
+        var resolved = Constants.normalizeUidFilterMode(config.uidFilterMode)
+        var bestRank = -1
+        for (pkg in packages) {
+            val override = Constants.normalizeUidFilterModeOverride(config.scope[pkg]?.uidFilterModeOverride)
+                ?: continue
+            val rank = when (override) {
+                Constants.UID_FILTER_MODE_NOTIFY -> 3
+                Constants.UID_FILTER_MODE_STATIC -> 2
+                else -> 1
+            }
+            if (rank > bestRank) {
+                bestRank = rank
+                resolved = override
+            }
+        }
+        return resolved
     }
 
     private fun reasonPriority(reason: String): Int = when {
@@ -210,39 +342,117 @@ class UidPolicyPublisher(
         try {
             root.mkdirs()
             Os.chmod(root.path, 0x1ed) // 0755, owned by system; no app write access.
+            mediaRoot.mkdirs()
+            Os.chmod(mediaRoot.path, 0x1ed)
+
             val snapshot = service.getConfig()
-            if (!snapshot.uidFilterEnabled || snapshot.uidFilterRevision != 3) {
-                disableImmediately(version)
-                return true
+            val uidEnabled = snapshot.uidFilterEnabled && snapshot.uidFilterRevision == 3
+            val bootId = File("/proc/sys/kernel/random/boot_id").readText().trim()
+            cachedBootId = bootId
+
+            val uidGen = if (uidEnabled) "g${Process.myPid()}_${System.nanoTime()}" else null
+            val uidDirectory = uidGen?.let {
+                File(root, it).apply {
+                    mkdirs()
+                    Os.chmod(path, 0x1ed)
+                }
             }
-            val generation = "g${Process.myPid()}_${System.nanoTime()}"
-            val directory = File(root, generation).apply { mkdirs() }
-            Os.chmod(directory.path, 0x1ed)
+            val byPkgRoot = uidDirectory?.let {
+                File(it, "by_pkg").apply {
+                    mkdirs()
+                    Os.chmod(path, 0x1ed)
+                }
+            }
+
             var callers = 0
             val publishedPackages = mutableSetOf<String>()
             val newAffected = mutableSetOf<Pair<String, Int>>()
             val diagnostics = mutableMapOf<String, String>()
+            val newOwnerUidMap = mutableMapOf<Pair<Int, String>, Int>()
+            val mediaLines = mutableListOf<String>()
+            val configuredCandidatePkgs = buildSet {
+                for (template in snapshot.templates.values) {
+                    for (pkg in template.appList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }
+                for (appCfg in snapshot.scope.values) {
+                    for (pkg in appCfg.extraAppList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                    for (pkg in appCfg.extraOppositeAppList) {
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }
+            }
+
             binderLocalScope {
                 for (user in UserManagerUtils.userIds) {
                     val apps = service.pms.getInstalledApplicationsCompat(0L, user)
-                    // Record out-of-range / system scoped apps first for accurate diagnostics.
-                    for (app in apps) {
-                        val pkg = app.packageName
-                        if (pkg !in snapshot.scope) continue
-                        if (app.uid % 100000 !in 10000..19999) {
-                            val r = when {
-                                pkg in excluded -> "EXCLUDED_APP"
-                                app.isSystemApp() -> "SYSTEM_APP"
-                                else -> "INVALID_UID"
-                            }
-                            recordPackageDiagnostic(diagnostics, pkg, r)
+                    val installedPkgs = apps.mapTo(HashSet()) { it.packageName }
+                    val userPkgDir = byPkgRoot?.let {
+                        File(it, user.toString()).apply {
+                            mkdirs()
+                            Os.chmod(path, 0x1ed)
                         }
                     }
+
+                    // Record out-of-range / system scoped apps first for accurate diagnostics.
+                    if (uidEnabled) {
+                        for (app in apps) {
+                            val pkg = app.packageName
+                            if (pkg !in snapshot.scope) continue
+                            if (app.uid % 100000 !in 10000..19999) {
+                                val r = when {
+                                    pkg in excluded -> "EXCLUDED_APP"
+                                    app.isSystemApp() -> "SYSTEM_APP"
+                                    else -> "INVALID_UID"
+                                }
+                                recordPackageDiagnostic(diagnostics, pkg, r)
+                            }
+                        }
+                    }
+
                     val byUid = apps.filter { it.uid % 100000 in 10000..19999 }
                         .groupBy { it.uid }
+
                     for ((uid, group) in byUid) {
                         val scopedInGroup = group.filter { it.packageName in snapshot.scope }
-                        // A shared UID with a system/critical app is never targeted.
+                        if (scopedInGroup.isEmpty()) continue
+
+                        // MediaProvider FUSE hiding applies to all non-excluded scoped user apps
+                        // even when userspace UID seccomp filtering is OFF or yielded to Tosya.
+                        if (group.none { it.isSystemApp() || it.packageName in excluded }) {
+                            val groupPkgs = group.mapTo(HashSet()) { it.packageName }
+                            val hiddenInstalledPkgs = apps.asSequence()
+                                .filter { target ->
+                                    target.uid != uid &&
+                                        scopedInGroup.any { caller ->
+                                            service.shouldHide(caller.packageName, target.packageName)
+                                        }
+                                }
+                                .map { it.packageName }
+                            val hiddenUninstalledPkgs = configuredCandidatePkgs.asSequence()
+                                .filter { pkg ->
+                                    pkg !in installedPkgs &&
+                                        pkg !in groupPkgs &&
+                                        scopedInGroup.any { caller ->
+                                            service.shouldHide(caller.packageName, pkg)
+                                        }
+                                }
+                            val hiddenMediaPkgs = (hiddenInstalledPkgs + hiddenUninstalledPkgs)
+                                .map { it.lowercase(Locale.ROOT) }
+                                .distinct()
+                                .sorted()
+                                .toList()
+                            if (hiddenMediaPkgs.isNotEmpty()) {
+                                mediaLines.add("$uid ${hiddenMediaPkgs.joinToString(" ")}")
+                            }
+                        }
+
+                        if (!uidEnabled || uidDirectory == null) continue
+
+                        // A shared UID with a system/critical app is never targeted for UID seccomp.
                         if (group.any { it.isSystemApp() || it.packageName in excluded }) {
                             for (app in scopedInGroup) {
                                 val r = when {
@@ -284,61 +494,112 @@ class UidPolicyPublisher(
                             configured.forEach { recordPackageDiagnostic(diagnostics, it, "NO_HIDDEN_TARGETS") }
                             continue
                         }
-                        configured.forEach {
-                            newAffected.add(it to user)
-                            publishedPackages.add(it)
-                            recordPackageDiagnostic(diagnostics, it, "ACTIVE")
+                        val mode = resolveGroupMode(snapshot, configured)
+                        val ruleBody = "HMA_UID_4\n${uid}\n${mode}\n" + hidden.joinToString("\n", postfix = "\n")
+                        configured.forEach { pkg ->
+                            newAffected.add(pkg to user)
+                            publishedPackages.add(pkg)
+                            newOwnerUidMap[user to pkg] = uid
+                            recordPackageDiagnostic(diagnostics, pkg, "ACTIVE")
+                            userPkgDir?.let { dir -> atomicWrite(File(dir, pkg), ruleBody) }
                         }
-                        atomicWrite(File(directory, uid.toString()),
-                            "HMA_UID_3\n${uid}\n" + hidden.joinToString("\n", postfix = "\n"))
+                        atomicWrite(File(uidDirectory, uid.toString()), ruleBody)
                         callers++
                     }
                 }
             }
+
+            // Prepare MediaProvider FUSE snapshot atomically.
+            val mediaGen = if (mediaLines.isNotEmpty()) "m${Process.myPid()}_${System.nanoTime()}" else null
+            if (mediaGen != null) {
+                val mediaDir = File(mediaRoot, mediaGen).apply {
+                    mkdirs()
+                    Os.chmod(path, 0x1ed)
+                }
+                val content = buildString {
+                    append("HMA_MEDIA_1\n")
+                    mediaLines.forEach { append(it).append('\n') }
+                }
+                atomicWrite(File(mediaDir, "rules.txt"), content)
+            }
+
             val pkgCount = publishedPackages.size
-            // Config changes during computation leave the old snapshot active.
-            atomicWrite(File(directory, "summary"), "callers=$callers\npackages=$pkgCount\nversion=${BuildConfig.APP_VERSION_NAME}\n")
-            val bootId = File("/proc/sys/kernel/random/boot_id").readText().trim()
+            if (uidDirectory != null) {
+                atomicWrite(
+                    File(uidDirectory, "summary"),
+                    "callers=$callers\npackages=$pkgCount\nmode=${Constants.normalizeUidFilterMode(snapshot.uidFilterMode)}\nversion=${BuildConfig.APP_VERSION_NAME}\n",
+                )
+            }
+
             synchronized(publicationLock) {
-                if (service.getConfig() !== snapshot || (!snapshot.uidFilterEnabled || snapshot.uidFilterRevision != 3)) {
+                if (service.getConfig() !== snapshot) {
                     schedule()
                     return true
                 }
-                atomicWrite(File(root, "active"), "$bootId $generation\n")
-                eligiblePackages = publishedPackages.toSet()
-                diagnosticsByPackage = diagnostics.toMap()
-                affected = newAffected.toSet()
-                status = "READY $pkgCount"
+                if (mediaGen != null) {
+                    atomicWrite(File(mediaRoot, "active"), "$bootId $mediaGen\n")
+                    val prevMedia = activeMediaGeneration
+                    activeMediaGeneration = mediaGen
+                    pruneGenerations(mediaRoot, mediaGenerationPattern, setOfNotNull(mediaGen, prevMedia))
+                } else {
+                    atomicWrite(File(mediaRoot, "active"), "OFF\n")
+                    activeMediaGeneration = null
+                    pruneGenerations(mediaRoot, mediaGenerationPattern, emptySet())
+                }
+
+                if (!uidEnabled || uidGen == null) {
+                    atomicWrite(File(root, "active"), "OFF\n")
+                    eligiblePackages = emptySet()
+                    diagnosticsByPackage = emptyMap()
+                    ownerUidByUserAndPkg = emptyMap()
+                    clearIsolatedDir()
+                    status = "OFF"
+                    activeGeneration = null
+                    pruneGenerations(root, generationPattern, emptySet())
+                } else {
+                    atomicWrite(File(root, "active"), "$bootId $uidGen\n")
+                    eligiblePackages = publishedPackages.toSet()
+                    diagnosticsByPackage = diagnostics.toMap()
+                    ownerUidByUserAndPkg = newOwnerUidMap.toMap()
+                    affected = newAffected.toSet()
+                    status = "READY $pkgCount"
+                    val previousGeneration = activeGeneration
+                    activeGeneration = uidGen
+                    pruneGenerations(root, generationPattern, setOfNotNull(uidGen, previousGeneration))
+                }
                 publishedSignature = inputSignature(snapshot)
-                val previousGeneration = activeGeneration
-                activeGeneration = generation
-                pruneGenerations(setOfNotNull(generation, previousGeneration))
             }
             val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
-            logI(TAG) { "Published UID rules: $pkgCount package(s), $callers caller(s), ${elapsedMs}ms" }
+            logI(TAG) {
+                "Published rules: uidEnabled=$uidEnabled uidPkgs=$pkgCount uidCallers=$callers mediaCallers=${mediaLines.size} (${elapsedMs}ms)"
+            }
             return true
         } catch (cause: Throwable) {
-            // Disable future installations on failure; an old allow/deny list is not substituted.
+            // Disable future UID installations on failure; an old allow/deny list is not substituted.
             runCatching { atomicWrite(File(root, "active"), "OFF\n") }
             eligiblePackages = emptySet()
             diagnosticsByPackage = emptyMap()
+            ownerUidByUserAndPkg = emptyMap()
+            clearIsolatedDir()
             // Keep 'affected' so processes started with the old rules can still be restarted.
             publishedSignature = null
             activeGeneration = null
             status = "ERROR ${cause.javaClass.simpleName}: ${cause.message.orEmpty().lineSequence().firstOrNull().orEmpty().take(160)}"
-            logE(TAG, cause) { "UID policy publication failed; new processes stay unchanged" }
+            logE(TAG, cause) { "UID/Media policy publication failed; new processes stay unchanged" }
             return false
         }
     }
 
-    /** Digest of the configuration fields that can change published UID rules. */
+    /** Digest of the configuration fields that can change published UID or Media rules. */
     private fun inputSignature(config: JsonConfig): String {
         val builder = StringBuilder()
         builder.append(config.uidFilterEnabled).append('|')
             .append(config.uidFilterRevision).append('|')
+            .append(Constants.normalizeUidFilterMode(config.uidFilterMode)).append('|')
         config.scope.entries.sortedBy { it.key }.forEach { (pkg, app) ->
             builder.append(pkg).append('=')
                 .append(app.uidFilterForApp).append(',')
+                .append(Constants.normalizeUidFilterModeOverride(app.uidFilterModeOverride).orEmpty()).append(',')
                 .append(app.useWhitelist).append(',')
                 .append(app.excludeSystemApps).append(',')
                 .append(app.extraAppList.joinToString(",")).append(',')
@@ -368,16 +629,16 @@ class UidPolicyPublisher(
     }
 
     /** Remove obsolete generation directories, keeping the active one and the previous one. */
-    private fun pruneGenerations(keep: Set<String>) {
-        val children = root.listFiles() ?: return
+    private fun pruneGenerations(dir: File, pattern: Regex, keep: Set<String>) {
+        val children = dir.listFiles() ?: return
         var removed = 0
         for (child in children) {
             if (!child.isDirectory) continue
             val name = child.name
-            if (name in keep || !generationPattern.matches(name)) continue
+            if (name in keep || !pattern.matches(name)) continue
             if (runCatching { child.deleteRecursively() }.getOrDefault(false)) removed++
         }
-        if (removed > 0) logI(TAG) { "Pruned $removed obsolete UID rule generation(s)" }
+        if (removed > 0) logI(TAG) { "Pruned $removed obsolete rule generation(s) in ${dir.name}" }
     }
 
     private fun atomicWrite(file: File, text: String) {
@@ -390,5 +651,6 @@ class UidPolicyPublisher(
     companion object {
         private const val TAG = "UidPolicy"
         private val generationPattern = Regex("g\\d+_\\d+")
+        private val mediaGenerationPattern = Regex("m\\d+_\\d+")
     }
 }

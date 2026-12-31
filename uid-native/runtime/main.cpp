@@ -48,9 +48,18 @@ void ZygoteLoaderModule::preSpecializeCommon(const char *package_name, const cha
 }
 
 void ZygoteLoaderModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
-    if (!(args->is_child_zygote && *args->is_child_zygote)) uidFilter.prepare(api, args->uid);
     RAIIStr process_name = get_string_data(env, args->nice_name);
     RAIIStr data_dir = get_string_data(env, args->app_data_dir);
+
+    if (!(args->is_child_zygote && *args->is_child_zygote)) {
+        uidFilter.prepare(api, args->uid, process_name);
+    }
+
+    bool tried_media = false;
+    if (process_name && HmaMediaFuseHook::isMediaProviderPackage(process_name)) {
+        tried_media = true;
+        mediaFuseHook.prepare(api, process_name);
+    }
 
     if (!process_name || !data_dir) {
         LOGD("skip injecting into %d because its process_name or app_data_dir is null", args->uid);
@@ -62,12 +71,19 @@ void ZygoteLoaderModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
         return;
     }
 
+    if (!tried_media && HmaMediaFuseHook::isMediaProviderPackage(package_name)) {
+        mediaFuseHook.prepare(api, package_name);
+    }
+
     preSpecializeCommon(package_name, process_name);
 }
 
 void ZygoteLoaderModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
     callJavaPostSpecialize();
-    if (uidFilter.finish()) api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+    mediaFuseHook.postSpecialize();
+    if (uidFilter.finish() && !mediaFuseHook.isActive()) {
+        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+    }
 }
 
 void ZygoteLoaderModule::preServerSpecialize(zygisk::ServerSpecializeArgs *args) {

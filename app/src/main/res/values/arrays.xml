@@ -39,6 +39,32 @@
         <item>2</item>
     </string-array>
 
+    <string-array name="uid_filter_mode_texts" translatable="false">
+        <item>@string/uid_filter_mode_auto</item>
+        <item>@string/uid_filter_mode_static</item>
+        <item>@string/uid_filter_mode_notify</item>
+    </string-array>
+
+    <string-array name="uid_filter_mode_values" translatable="false">
+        <item>auto</item>
+        <item>static</item>
+        <item>notify</item>
+    </string-array>
+
+    <string-array name="uid_filter_mode_override_texts" translatable="false">
+        <item>@string/uid_filter_mode_inherit</item>
+        <item>@string/uid_filter_mode_auto</item>
+        <item>@string/uid_filter_mode_static</item>
+        <item>@string/uid_filter_mode_notify</item>
+    </string-array>
+
+    <string-array name="uid_filter_mode_override_values" translatable="false">
+        <item>inherit</item>
+        <item>auto</item>
+        <item>static</item>
+        <item>notify</item>
+    </string-array>
+
     <string-array name="color_values" translatable="false">
         <item>SAKURA</item>
         <item>MATERIAL_RED</item>

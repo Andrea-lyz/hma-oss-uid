@@ -62,6 +62,27 @@ class DetectorAppsPreset  : BasePreset(NAME) {
 
         // Other checkers
         "com.bryancandi.knoxcheck",
+
+        // Additional detector apps
+        "com.wuying.hmadetector",
+        "com.wuying.wdetector",
+        "com.scdetector.app",
+        "com.envdetector",
+        "wu.hmal.detector",
+        "wu.zygisk.killer",
+        "com.reveny.devicecheck",
+        "com.maple.detect",
+        "com.tsng.applistdetector",
+        "io.github.vvb2060.ruru",
+        "com.ruru.detector",
+        "io.github.a13e300.dsf_detector",
+        "com.envguard.checker",
+        "com.fantasytat.propdetector",
+        "com.OrangeEnvironment.Detector",
+        "com.checker.env",
+        "com.detect.integrity",
+        "dev.bananative.android",
+        "com.zmrrootdetector.safe",
     )
 
     override fun canBeAddedIntoPreset(appInfo: ApplicationInfo): Boolean {

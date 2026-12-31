@@ -89,10 +89,12 @@ class UidFilterActivity : AppCompatActivity() {
                     var status = "PENDING"
                     for (attempt in 0 until 300) {
                         status = ServiceClient.uidFilterStatus
-                        if ((enabled && status.startsWith("READY ")) || (!enabled && status == "OFF") || status.startsWith("ERROR")) break
+                        if ((enabled && (status.startsWith("READY ") || status == "TOSYA_ACTIVE")) ||
+                            (!enabled && (status == "OFF" || status == "OFF_TOSYA")) ||
+                            status.startsWith("ERROR")) break
                         Thread.sleep(100)
                     }
-                    check(if (enabled) status.startsWith("READY ") else status == "OFF") { "规则尚未就绪：$status，请刷新后重试" }
+                    check(if (enabled) (status.startsWith("READY ") || status == "TOSYA_ACTIVE") else (status == "OFF" || status == "OFF_TOSYA")) { "规则尚未就绪：$status，请刷新后重试" }
                     val stopped = ServiceClient.restartUidFilterTargets()
                     "${if (enabled) "已启用规则" else "已关闭规则"}，已结束 $stopped 个受保护应用。重新打开后生效。\n规则状态：$status"
                 }

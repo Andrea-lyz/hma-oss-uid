@@ -20,6 +20,14 @@ data class JsonConfig(
     /** Current notification engine used for newly created configurations. */
     var uidFilterRevision: Int = 3,
 
+    /**
+     * Userspace UID filtering strategy:
+     * - "auto": yield to Tosya kernel module when active; otherwise use low-footprint static cBPF
+     * - "static": always enforce static cBPF (SECCOMP_RET_ERRNO|ESRCH; zero vol_ctx)
+     * - "notify": always enforce enhanced USER_NOTIF broker (nested NEW_LISTENER compatible)
+     */
+    var uidFilterMode: String = Constants.UID_FILTER_MODE_AUTO,
+
     /** Remembers an explicit user opt-out for defaultConfig's UID filtering across enableHide toggles. */
     var defaultConfigUidFilterOptOut: Boolean = false,
 
@@ -128,6 +136,9 @@ data class JsonConfig(
     data class AppConfig(
         /** Per-app UID filter preference. Existing configurations migrate enabled. */
         var uidFilterForApp: Boolean = true,
+
+        /** Optional per-app UID engine mode override ("auto" / "static" / "notify"), null = inherit global. */
+        var uidFilterModeOverride: String? = null,
 
         /**
          * Is it a blacklist or whitelist configuration?

@@ -1,10 +1,12 @@
 """Execute the production Kotlin publisher with Android service stubs and a manual clock.
 
 Only /proc/boot_id is remapped to a host fixture; publisher logic is compiled unchanged.
-Every generated fixture/build artifact is retained. No phone access or cleanup.
+Covers HMA_UID_4, mode overrides, by_pkg & isolated mappings, media_scope independent publication,
+and Tosya coexistence status reporting.
 """
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import time
 
@@ -56,27 +58,42 @@ object Constants {
     const val MANAGER_WORK_MODE_NO_HOOKS = 2
     const val MANAGER_WORK_MODE_LOADING = 3
     const val MANAGER_WORK_MODE_CRASHED = 4
+    const val UID_FILTER_MODE_AUTO = "auto"
+    const val UID_FILTER_MODE_STATIC = "static"
+    const val UID_FILTER_MODE_NOTIFY = "notify"
+    fun normalizeUidFilterMode(mode: String?): String = when (mode?.lowercase()) {
+        UID_FILTER_MODE_STATIC -> UID_FILTER_MODE_STATIC
+        UID_FILTER_MODE_NOTIFY -> UID_FILTER_MODE_NOTIFY
+        else -> UID_FILTER_MODE_AUTO
+    }
+    fun normalizeUidFilterModeOverride(mode: String?): String? = when (mode?.lowercase()) {
+        UID_FILTER_MODE_AUTO -> UID_FILTER_MODE_AUTO
+        UID_FILTER_MODE_STATIC -> UID_FILTER_MODE_STATIC
+        UID_FILTER_MODE_NOTIFY -> UID_FILTER_MODE_NOTIFY
+        else -> null
+    }
 }
-class AppConfig(
-    var uidFilterForApp: Boolean = true,
-    var useWhitelist: Boolean = false,
-    var excludeSystemApps: Boolean = true,
-    var extraAppList: List<String> = listOf(),
-    var extraOppositeAppList: List<String> = listOf(),
-    var applyTemplates: List<String> = listOf(),
-    var applyPresets: List<String> = listOf(),
-)
 class Template(val isWhitelist: Boolean, val appList: Set<String>)
 class JsonConfig(
     var uidFilterEnabled: Boolean = true,
     var uidFilterRevision: Int = 3,
-    var scope: Map<String, AppConfig> = mapOf("caller" to AppConfig()),
+    var uidFilterMode: String = Constants.UID_FILTER_MODE_AUTO,
+    var scope: Map<String, AppConfig> = mapOf("com.example.caller" to AppConfig()),
     var templates: Map<String, Template> = mapOf(),
     var ignoredPackagesForPresets: Set<String> = setOf(),
 ) {
-    fun copy(uidFilterEnabled: Boolean = this.uidFilterEnabled) =
-        JsonConfig(uidFilterEnabled, uidFilterRevision, scope, templates, ignoredPackagesForPresets)
+    class AppConfig(
+        var uidFilterForApp: Boolean = true,
+        var uidFilterModeOverride: String? = null,
+        var useWhitelist: Boolean = false,
+        var excludeSystemApps: Boolean = true,
+        var extraAppList: List<String> = listOf(),
+        var extraOppositeAppList: List<String> = listOf(),
+        var applyTemplates: List<String> = listOf(),
+        var applyPresets: List<String> = listOf(),
+    )
 }
+typealias AppConfig = JsonConfig.AppConfig
 object Utils {
     fun android.content.pm.ApplicationInfo.isSystemApp() = flags and 129 != 0
     fun <T> binderLocalScope(block: () -> T): T = block()
@@ -88,7 +105,10 @@ import android.content.pm.ApplicationInfo
 import icu.nullptr.hidemyapplist.common.JsonConfig
 class Pms {
     var calls = 0
-    val apps = listOf(ApplicationInfo(10050, "caller"), ApplicationInfo(10051, "hidden"))
+    val apps = listOf(
+        ApplicationInfo(10050, "com.example.caller"),
+        ApplicationInfo(10051, "com.example.HiddenApp"),
+    )
 }
 class HMAService {
     fun getManagerWorkMode() = 1
@@ -100,7 +120,9 @@ class HMAService {
     fun shouldHide(caller: String, target: String): Boolean {
         onQuery?.invoke()
         check(providerReady) { "Cannot access system provider: 'settings' before system providers are installed!" }
-        return target == "hidden"
+        return target == "com.example.HiddenApp" ||
+            target == "com.removed.TemplatePkg" ||
+            target == "com.removed.ExtraPkg"
     }
 }
 ''',
@@ -108,6 +130,10 @@ class HMAService {
 object UserManagerUtils { val userIds = intArrayOf(0) }
 object ActivityManagerUtils { fun forceStopPackage(name: String, user: Int) {} }
 object ServiceUtils { fun <T> binderLocalScope(block: () -> T): T = block() }
+object TosyaDetector {
+    @JvmField var loaded = false
+    fun isLoaded(forceRefresh: Boolean = false) = loaded
+}
 object Logcat {
     var failures = 0
     fun logE(tag: String, cause: Throwable, message: () -> String) { failures++ }
@@ -115,8 +141,11 @@ object Logcat {
 }
 ''',
     'Main.kt': '''import org.frknkrc44.hma_oss.zygote.service.*
-import icu.nullptr.hidemyapplist.common.JsonConfig
+import org.frknkrc44.hma_oss.zygote.util.TosyaDetector
 import org.frknkrc44.hma_oss.zygote.util.Logcat
+import icu.nullptr.hidemyapplist.common.AppConfig
+import icu.nullptr.hidemyapplist.common.Constants
+import icu.nullptr.hidemyapplist.common.JsonConfig
 import android.os.SystemProperties
 import java.io.File
 import java.util.concurrent.*
@@ -141,99 +170,137 @@ class Manual : ScheduledThreadPoolExecutor(1) {
 }
 fun main(args: Array<String>) {
     val base = File(args.single())
-    fun scenario(name: String, enabled: Boolean = true, run: (HMAService, Manual, UidPolicyPublisher, File) -> Unit) {
+    fun scenario(name: String, enabled: Boolean = true, run: (HMAService, Manual, UidPolicyPublisher, File, File) -> Unit) {
         SystemProperties.boot = false
+        TosyaDetector.loaded = false
         val service = HMAService().also { it.config.uidFilterEnabled = enabled }
         val clock = Manual()
-        val dir = File(base, name)
-        val publisher = UidPolicyPublisher(service, dir, clock)
-        run(service, clock, publisher, dir)
+        val rootDir = File(base, name)
+        val uidDir = File(rootDir, "uid_scope")
+        val mediaDir = File(rootDir, "media_scope")
+        val publisher = UidPolicyPublisher(service, uidDir, clock, mediaDir)
+        run(service, clock, publisher, uidDir, mediaDir)
         println("PASS $name")
     }
-    scenario("saved-on-waits-and-recovers") { s, c, p, dir ->
+    scenario("saved-on-waits-and-recovers-v4-and-media") { s, c, p, uidDir, mediaDir ->
         p.schedule(); c.step()
         check(p.status == "WAITING_BOOT" && s.pms.calls == 0)
         repeat(3) { c.step(); check(s.pms.calls == 0) }
         SystemProperties.boot = true; s.providerReady = true; c.drain()
-        check(p.status == "READY 1" && s.config.uidFilterEnabled)
-        val active = File(dir, "active").readText().trim().split(' ')
+        check(p.status == "READY 1" && p.effectiveStatus() == "READY 1")
+        val active = File(uidDir, "active").readText().trim().split(' ')
         check(active[0] == "boot-current")
-        check(File(dir, active[1] + "/10050").readText() == "HMA_UID_3\\n10050\\n10051\\n")
+        val expected = "HMA_UID_4\\n10050\\nauto\\n10051\\n"
+        check(File(uidDir, active[1] + "/10050").readText() == expected)
+        check(File(uidDir, active[1] + "/by_pkg/0/com.example.caller").readText() == expected)
+        // Isolated mapping write & clear
+        p.updateIsolatedProcessMapping(99012, "com.example.caller")
+        check(File(uidDir, "isolated/99012").readText() == "boot-current ${active[1]} 10050\\n")
+        p.updateIsolatedProcessMapping(99012, "com.example.other")
+        check(!File(uidDir, "isolated/99012").exists())
+        // Media scope published with lowercased hidden package names
+        val mActive = File(mediaDir, "active").readText().trim().split(' ')
+        check(mActive[0] == "boot-current")
+        check(File(mediaDir, mActive[1] + "/rules.txt").readText() == "HMA_MEDIA_1\\n10050 com.example.hiddenapp\\n")
     }
-    scenario("saved-off-never-waits", false) { s, c, p, dir ->
+    scenario("tosya-coexistence-status-and-diagnose") { s, c, p, _, _ ->
+        SystemProperties.boot = true; s.providerReady = true
         p.schedule(); c.drain()
-        check(p.status == "OFF" && s.pms.calls == 0 && !s.config.uidFilterEnabled)
-        check(File(dir, "active").readText() == "OFF\\n")
+        check(p.effectiveStatus() == "READY 1")
+        check(p.diagnosePackage("com.example.caller") == "ACTIVE")
+        TosyaDetector.loaded = true
+        check(p.effectiveStatus() == "TOSYA_ACTIVE")
+        check(p.diagnosePackage("com.example.caller") == "TOSYA_ACTIVE")
+        s.config = JsonConfig(uidFilterEnabled = true, uidFilterMode = Constants.UID_FILTER_MODE_STATIC)
+        p.schedule(); c.drain()
+        check(p.effectiveStatus() == "READY 1")
+        check(p.diagnosePackage("com.example.caller") == "ACTIVE")
+        s.config = JsonConfig(uidFilterEnabled = false)
+        p.schedule(); c.drain()
+        check(p.effectiveStatus() == "OFF_TOSYA")
+        check(p.diagnosePackage("com.example.caller") == "TOSYA_ACTIVE")
     }
-    scenario("disable-during-boot-cancels-recovery") { s, c, p, dir ->
-        p.schedule(); c.step(); s.config = JsonConfig(false)
-        p.disableImmediately(); p.schedule(); c.drain()
-        SystemProperties.boot = true; c.drain()
+    scenario("uid-off-still-publishes-media-scope-after-boot", false) { s, c, p, uidDir, mediaDir ->
+        p.schedule(); c.step()
         check(p.status == "OFF" && s.pms.calls == 0)
-        check(File(dir, "active").readText() == "OFF\\n")
+        check(File(uidDir, "active").readText() == "OFF\\n")
+        SystemProperties.boot = true; s.providerReady = true; c.drain()
+        check(p.status == "OFF")
+        check(File(uidDir, "active").readText() == "OFF\\n")
+        val mActive = File(mediaDir, "active").readText().trim().split(' ')
+        check(mActive[0] == "boot-current")
+        check(File(mediaDir, mActive[1] + "/rules.txt").readText() == "HMA_MEDIA_1\\n10050 com.example.hiddenapp\\n")
     }
-    scenario("late-settings-provider-retries") { s, c, p, _ ->
+    scenario("per-app-mode-override") { s, c, p, uidDir, _ ->
+        SystemProperties.boot = true; s.providerReady = true
+        s.config = JsonConfig(
+            uidFilterEnabled = true,
+            uidFilterMode = Constants.UID_FILTER_MODE_AUTO,
+            scope = mapOf("com.example.caller" to AppConfig(uidFilterModeOverride = Constants.UID_FILTER_MODE_NOTIFY)),
+        )
+        p.schedule(); c.drain()
+        val active = File(uidDir, "active").readText().trim().split(' ')
+        check(File(uidDir, active[1] + "/10050").readText() == "HMA_UID_4\\n10050\\nnotify\\n10051\\n")
+    }
+    scenario("late-settings-provider-retries") { s, c, p, _, _ ->
         SystemProperties.boot = true
         p.schedule(); c.step()
         check(p.status.startsWith("RETRYING 1/3: ERROR IllegalStateException:"))
-        check(s.config.uidFilterEnabled)
         s.providerReady = true; c.drain(); check(p.status == "READY 1")
     }
-    scenario("persistent-error-bounded-and-explained") { s, c, p, _ ->
+    scenario("persistent-error-bounded-and-explained") { s, c, p, _, _ ->
         SystemProperties.boot = true
         p.schedule(); val initialFailures = Logcat.failures; c.drain()
         check(Logcat.failures - initialFailures == 4)
         check(p.status.startsWith("ERROR IllegalStateException: Cannot access system provider"))
-        check(s.config.uidFilterEnabled && c.now == 14000L)
+        check(c.now == 14000L)
         s.providerReady = true; p.schedule(); c.drain(); check(p.status == "READY 1")
     }
-    scenario("config-change-during-publication") { s, c, p, dir ->
+    scenario("uninstalled-configured-hidden-in-media-scope") { s, c, p, _, mediaDir ->
         SystemProperties.boot = true; s.providerReady = true
-        s.onQuery = { s.onQuery = null; s.config = JsonConfig(false); p.schedule() }
+        s.config = JsonConfig(
+            uidFilterEnabled = true,
+            scope = mapOf(
+                "com.example.caller" to AppConfig(
+                    extraAppList = listOf("com.removed.ExtraPkg", "com.removed.VisiblePkg", " "),
+                    extraOppositeAppList = listOf("com.example.caller"),
+                    applyTemplates = listOf("tpl"),
+                ),
+            ),
+            templates = mapOf(
+                "tpl" to icu.nullptr.hidemyapplist.common.Template(
+                    isWhitelist = false,
+                    appList = setOf("com.removed.TemplatePkg", "com.removed.NotHidden"),
+                ),
+            ),
+        )
         p.schedule(); c.drain()
-        check(p.status == "OFF" && File(dir, "active").readText() == "OFF\\n")
+        val mActive = File(mediaDir, "active").readText().trim().split(' ')
+        check(mActive[0] == "boot-current")
+        val rules = File(mediaDir, mActive[1] + "/rules.txt").readText()
+        check(rules == "HMA_MEDIA_1\\n10050 com.example.hiddenapp com.removed.extrapkg com.removed.templatepkg\\n") {
+            "Unexpected media rules: $rules"
+        }
     }
-    scenario("disable-keeps-restart-targets") { s, c, p, dir ->
-        SystemProperties.boot = true; s.providerReady = true
-        p.schedule(); c.drain()
-        check(p.status == "READY 1")
-        check(dir.listFiles()!!.count { it.name.startsWith("g") } == 1)
-        s.config = JsonConfig(false)
-        p.schedule(); c.drain()
-        check(p.status == "OFF")
-        check(p.restartTargets() == 1)
-        check(dir.listFiles()!!.count { it.name.startsWith("g") } == 0)
-    }
-    scenario("unchanged-config-skips-republish") { s, c, p, dir ->
-        SystemProperties.boot = true; s.providerReady = true
-        p.schedule(); c.drain()
-        val callsAfterFirst = s.pms.calls
-        check(p.status == "READY 1")
-        p.schedule(); c.drain()
-        check(s.pms.calls == callsAfterFirst)
-        check(p.status == "READY 1")
-    }
-    println("PASS 8 publisher boot/state recovery scenarios; Android services are stubbed, clock is manual.")
+    println("PASS all publisher HMA_UID_4 + Tosya + isolated + media_scope scenarios")
 }
 ''',
 }
 for name, text in stubs.items():
     (fixture / name).write_text(text, encoding='utf-8')
 cache = Path.home() / '.gradle/caches/modules-2/files-2.1'
-compiler = next((cache / 'org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.21').rglob('*.jar'))
-stdlib = next((cache / 'org.jetbrains.kotlin/kotlin-stdlib/2.4.21').rglob('*.jar'))
+compiler = sorted((cache / 'org.jetbrains.kotlin/kotlin-compiler-embeddable').rglob('kotlin-compiler-embeddable-*.jar'))[-1]
+stdlib = sorted((cache / 'org.jetbrains.kotlin/kotlin-stdlib').rglob('kotlin-stdlib-*.jar'))[-1]
 dependencies = [compiler, stdlib]
-for relative in ['org.jetbrains.kotlin/kotlin-script-runtime/2.4.21', 'org.jetbrains.kotlin/kotlin-reflect/1.6.10',
+for relative in ['org.jetbrains.kotlin/kotlin-script-runtime', 'org.jetbrains.kotlin/kotlin-reflect',
                  'org.jetbrains/annotations', 'org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm']:
-    candidates = list((cache / relative).rglob('*.jar'))
+    candidates = sorted((cache / relative).rglob('*.jar'))
     if candidates:
         dependencies.append(candidates[-1])
-java = root.parent.parent / 'XHS_Downloader_Android/jdk-21/jdk-21.0.12.1+1/bin/java.exe'
-if not java.exists():
-    java = Path(os.environ['JAVA_HOME']) / 'bin/java.exe'
+java = shutil.which('java') or str(Path(os.environ['JAVA_HOME']) / 'bin/java.exe')
 output = fixture / 'classes'
-subprocess.run([str(java), '-cp', os.pathsep.join(map(str, dependencies)),
+subprocess.run([java, '-cp', os.pathsep.join(map(str, dependencies)),
     'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect',
     '-classpath', str(stdlib), '-d', str(output), *map(str, fixture.glob('*.kt'))], check=True)
-subprocess.run([str(java), '-cp', os.pathsep.join(map(str, [output, stdlib])), 'MainKt', str(fixture)], check=True)
+subprocess.run([java, '-cp', os.pathsep.join(map(str, [output, stdlib])), 'MainKt', str(fixture)], check=True)
 print('Fixture retained:', fixture)

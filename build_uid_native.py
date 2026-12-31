@@ -27,6 +27,6 @@ cmd = [str(clang), '--target=aarch64-linux-android29', '--sysroot=' + str(toolch
        '-nostartfiles', '-Wl,--hash-style=both', '-Wl,--gc-sections', '-Wl,--exclude-libs,ALL', '-Wl,-Bsymbolic',
        '-Wl,-z,max-page-size=16384', '-Wl,--version-script=' + str(root / 'uid-native/exports.map'),
        '-Wl,--no-undefined', '-o', str(target),
-       *[str(src / name) for name in ['main.cpp', 'dex.cpp', 'uid_filter.cpp', 'uid_broker.cpp']], '-llog', '-ldl']
+       *[str(src / name) for name in ['main.cpp', 'dex.cpp', 'uid_filter.cpp', 'uid_broker.cpp', 'media_fuse_hook.cpp']], '-llog', '-ldl']
 subprocess.run(cmd, check=True)
 print(f'Built {target}: {target.stat().st_size} bytes')

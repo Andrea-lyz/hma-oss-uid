@@ -78,6 +78,14 @@
             android:summary="⏳ 正在读取状态"
             android:persistent="false"
             app:singleLineTitle="false" />
+        <ListPreference
+            android:defaultValue="auto"
+            android:entries="@array/uid_filter_mode_texts"
+            android:entryValues="@array/uid_filter_mode_values"
+            android:key="uidFilterMode"
+            android:summary="%s"
+            android:title="@string/uid_filter_mode_title"
+            app:singleLineTitle="false" />
         <Preference
             app:widgetLayout="@layout/preference_sub_menu_indicator"
             android:icon="@drawable/add_moderator_24px"

@@ -72,7 +72,7 @@ object ZLUtils {
         }
     }
 
-    fun EmulatedStackFrame.setArgument(index: Int, value: Any) {
+    fun EmulatedStackFrame.setArgument(index: Int, value: Any?) {
         val accessor = accessor()
 
         when (accessor.getArgumentShorty(index)) {
